@@ -1,4 +1,5 @@
 use grep_matcher::Matcher;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -410,10 +411,11 @@ fn block_row(block: SearchBlock) -> BlockRow {
         block.matches.into_iter().map(SearchLinePy::from).collect())
 }
 
-type NbRow = (String, usize, String, String, String, String, Vec<SearchLinePy>);
+type NbRow = (String, usize, String, String, String, String, Vec<SearchLinePy>, BTreeMap<String, String>);
 
 fn nb_row(cell: NbCell) -> NbRow {
-    (cell.path, cell.cell_index, cell.cell_id, cell.cell_type, cell.kind.to_string(), cell.source, cell.matches.into_iter().map(SearchLinePy::from).collect())
+    (cell.path, cell.cell_index, cell.cell_id, cell.cell_type, cell.kind.to_string(), cell.source, cell.matches.into_iter().map(SearchLinePy::from).collect(),
+        cell.nbdev)
 }
 
 #[pyclass(name = "NbIter", unsendable)]

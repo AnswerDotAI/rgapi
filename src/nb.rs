@@ -102,18 +102,31 @@ pub struct NbCell {
     pub kind: &'static str, // "match" | "context"
     pub source: String,
     pub matches: Vec<SearchLine>,
+    pub nbdev: BTreeMap<String, String>,
 }
 
-// Lean notebook model: only the fields we search; outputs/metadata are skipped by serde
-// without being allocated, which is the whole memory win over materializing the JSON in Python.
+// Lean notebook model: only id, cell_type, source, and metadata.nbdev; outputs and other metadata
+// are skipped by serde without being allocated, which is the whole memory win over Python JSON parsing.
 #[derive(Deserialize)]
 struct RawNb { #[serde(default)] cells: Vec<RawCell> }
 
+#[derive(Deserialize, Default)]
+struct RawMeta { #[serde(default)] nbdev: Value }
+
 #[derive(Deserialize)]
-struct RawCell { #[serde(default)] id: Option<Value>, #[serde(default)] cell_type: Option<String>, #[serde(default)] source: Source }
+struct RawCell {
+    #[serde(default)] id: Option<Value>, #[serde(default)] cell_type: Option<String>, #[serde(default)] source: Source, #[serde(default)]
+    metadata: Option<RawMeta>
+}
 
 impl RawCell {
     fn id_string(&self, index: usize) -> String { match &self.id { Some(Value::String(s)) => s.clone(), Some(v) => v.to_string(), None => index.to_string() } }
+    fn nbdev_meta(&self) -> BTreeMap<String, String> {
+        let Some(Value::Object(map)) = self.metadata.as_ref().map(|m| &m.nbdev) else { return BTreeMap::new(); };
+        map.iter().filter_map(|(k, v)| match v {
+            Value::String(s) => Some((k.clone(), s.clone())), Value::Bool(b) => Some((k.clone(), b.to_string())), _ => None
+        }).collect()
+    }
 }
 
 // nbformat `source` is a list of lines or a single string (or absent/null).
@@ -152,7 +165,8 @@ fn process_file(disp: String, nb: RawNb, matcher: &RegexMatcher, cell_context: u
     for (i, is_match) in emit {
         let (cid, ctype, src) = &info[i];
         let (kind, matches) = if is_match { ("match", matched.remove(&i).unwrap_or_default()) } else { ("context", Vec::new()) };
-        out.push(NbCell { path: disp.clone(), cell_index: i, cell_id: cid.clone(), cell_type: ctype.clone(), kind, source: src.clone(), matches });
+        out.push(NbCell { path: disp.clone(), cell_index: i, cell_id: cid.clone(), cell_type: ctype.clone(), kind, source: src.clone(), matches,
+            nbdev: nb.cells[i].nbdev_meta() });
     }
     Ok(out)
 }

@@ -402,8 +402,8 @@ def write_nb(path, cells):
     nb = dict(cells=cells, metadata={}, nbformat=4, nbformat_minor=5)
     path.write_text(json.dumps(nb))
 
-def _cell(cell_type, source, cid=None, outputs=None):
-    c = dict(cell_type=cell_type, metadata={}, source=source)
+def _cell(cell_type, source, cid=None, outputs=None, metadata=None):
+    c = dict(cell_type=cell_type, metadata=metadata or {}, source=source)
     if cell_type == "code":
         c["execution_count"] = None
         c["outputs"] = outputs or []
@@ -544,6 +544,24 @@ def test_nbcell_str_anchors_at_first_match(tmp_path):
     assert strs["c2"] == "nb.ipynb:c2:#| export…[L4]needle here"        # leading directive line kept
     assert strs["c3"] == "nb.ipynb:c3:needle first¶rest"              # match on line 1: unchanged
     assert strs["c4"] == "nb.ipynb:c4:#| export¶needle second"        # nothing elided: no marker
+
+
+def test_nbrg_nbdev_metadata(tmp_path):
+    from rgapi import search_nb
+    p = tmp_path / "nb.ipynb"
+    write_nb(p, [
+        _cell("code", ["a = 1\n", "b = 2\n", "c = 3\n", "needle = 4\n"], cid="c1",
+            metadata={"nbdev": {"export": "true"}, "execution": {"note": "needle"}}),
+        _cell("code", ["ctx = 1\n"], cid="c2", metadata={"nbdev": {"export": "utils", "eval": "false"}}),
+        _cell("code", ["needle2 = 5\n"], cid="c3", metadata={"nbdev": None}),
+        _cell("code", ["needle3 = 6\n"], cid="c4", metadata={"nbdev": {"export": True, "ignored": [1, 2]}}),
+    ])
+    res = {c.cell_id: c for c in search_nb("needle", p, display_path="nb.ipynb", cell_context=1)}
+    assert res["c1"].nbdev == {"export": "true"} and res["c1"].asdict()["nbdev"] == {"export": "true"}
+    assert str(res["c1"]) == "nb.ipynb:c1[export]:…[L4]needle = 4"
+    assert res["c2"].kind == "context" and str(res["c2"]) == "nb.ipynb:c2[eval=false export=utils]-ctx = 1"
+    assert res["c3"].nbdev == {} and str(res["c3"]) == "nb.ipynb:c3:needle2 = 5"
+    assert res["c4"].nbdev == {"export": "true"} and str(res["c4"]) == "nb.ipynb:c4[export]:needle3 = 6"
 
 def test_max_results_and_count(tmp_path):
     from rgapi import nbrg
