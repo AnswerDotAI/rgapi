@@ -7,7 +7,7 @@ name = "rgapi"
 dynamic = ["version"]
 description = "Python API for ripgrep-style file walking and searching"
 license = "Apache-2.0"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 readme = "README.md"
 authors = [{name = "Jeremy Howard", email = "j@fast.ai"}]
 classifiers = [
@@ -25,6 +25,7 @@ Homepage = "https://github.com/AnswerDotAI/rgapi"
 Repository = "https://github.com/AnswerDotAI/rgapi"
 Issues = "https://github.com/AnswerDotAI/rgapi/issues"
 
+Documentation = "https://AnswerDotAI.github.io/rgapi/"
 [project.entry-points.pyskills]
 rgapi = "rgapi.skill"
 

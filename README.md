@@ -198,11 +198,12 @@ cell_type    'code', 'markdown', or 'raw'
 kind         'match' or 'context'
 source       full cell source
 matches      list of SearchLine rows for the matched lines within the cell
+nbdev        dict of metadata.nbdev directives (empty if none)
 ```
 
 `NbCell.asdict()` returns these fields as a plain dictionary. Its `matches` field contains `SearchLine` dictionaries.
 
-`str()` and pretty display show one line per cell. Matches use `path:cell_id:source`. Context uses `path:cell_id-source`. Newline runs display as `¶`.
+`str()` and pretty display show one line per cell. Matches use `path:cell_id[directives]:source`, omitting the brackets when the cell has no `metadata.nbdev` directives. Context uses `-` before the source. Newline runs display as `¶`.
 
 A matching cell's display starts at its first matched line. Earlier lines are replaced by `…[Ln]`, where `n` is the matched line's one-based number within the cell. A leading `#|` directive is retained, as in `#| export…[L4]needle here`.
 
@@ -216,7 +217,7 @@ A matching cell's display starts at its first matched line. Earlier lines are re
 - `count=True` returns the number of matching cells.
 - `timeout_ms` applies a deadline with the same `stop_reason` values as `rg`.
 
-The parser reads only each cell's `id`, `cell_type`, and `source`. It skips outputs and metadata without loading embedded images or plots. `search_nb(pattern, path, ...)` searches a single notebook file in the same way. `nbrg` skips a `.ipynb` file that isn't valid JSON and issues a `RuntimeWarning` naming the file and the parse error. `search_nb` raises `ValueError` for such a file.
+The parser reads only each cell's `id`, `cell_type`, `source`, and `metadata.nbdev`. It skips outputs and all other metadata without loading embedded images or plots. `search_nb(pattern, path, ...)` searches a single notebook file in the same way. `nbrg` skips a `.ipynb` file that isn't valid JSON and issues a `RuntimeWarning` naming the file and the parse error. `search_nb` raises `ValueError` for such a file.
 
 `rgapi-nbrg` exposes notebook search without requiring a Python kernel:
 
