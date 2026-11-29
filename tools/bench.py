@@ -1,9 +1,7 @@
 #!/usr/bin/env python
 """Small rg vs rgapi benchmark.
 
-Creates temporary text fixtures, then compares ripgrep CLI startup/search cost with
-rgapi's in-process search. Import and fixture creation time are outside the timed
-sections.
+Creates temporary text fixtures, then compares ripgrep CLI startup/search cost with rgapi's in-process search. Import and fixture creation time are outside the timed sections.
 """
 
 import argparse, shutil, subprocess, tempfile, timeit

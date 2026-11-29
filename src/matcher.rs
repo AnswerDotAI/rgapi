@@ -6,16 +6,10 @@ use std::fmt::Display;
 
 use crate::RgApiError;
 
-/// fancy-regex counts every start position of an unanchored search against its
-/// backtracking limit. Its default of one million therefore fails hard patterns, such as
-/// those using backreferences, on lines longer than about a million characters. This limit allows
-/// lines of about 20 million characters. A catastrophic pattern still fails within about
-/// 0.2 seconds.
+/// fancy-regex counts every start position of an unanchored search against its backtracking limit. Its default of one million therefore fails hard patterns, such as those using backreferences, on lines longer than about a million characters. This limit allows lines of about 20 million characters. A catastrophic pattern still fails within about 0.2 seconds.
 const BACKTRACK_LIMIT: usize = 20_000_000;
 
-/// A fancy-regex matcher for grep-searcher. Ordinary line-safe patterns search whole
-/// buffers; other line-oriented patterns search individual lines, without terminators.
-/// Both paths use the same regex engine and return UTF-8 byte offsets.
+/// A fancy-regex matcher for grep-searcher. Ordinary line-safe patterns search whole buffers; other line-oriented patterns search individual lines, without terminators. Both paths use the same regex engine and return UTF-8 byte offsets.
 #[derive(Debug, Clone)]
 pub struct RegexMatcher { regex: Regex, line_oriented: bool, whole_buffer: bool }
 
@@ -62,9 +56,7 @@ impl RegexMatcher {
     }
 }
 
-/// Compile a content regex, including backreferences and lookaround.
-/// With `multiline=false`, matching is confined to individual lines and literal
-/// line endings are rejected. With `multiline=true`, the whole input is searched.
+/// Compile a content regex, including backreferences and lookaround. With `multiline=false`, matching is confined to individual lines and literal line endings are rejected. With `multiline=true`, the whole input is searched.
 pub fn compile_regex(pattern: &str, case_sensitive: Option<bool>, smart_case: bool, multiline: bool) -> Result<RegexMatcher, RgApiError> {
     if pattern.is_empty() { return Err(RgApiError::new("pattern may not be empty")); }
     RegexMatcher::build(pattern, case_sensitive, smart_case, !multiline, true)

@@ -13,10 +13,7 @@ from . import MAXLEN, _core, _walk, _walk_args, _fs_path, _display_path, _acall,
 class NbCell:
     """A notebook cell that matched (or provides context for) a search.
 
-    Fields: `path`, `cell_index`, `cell_id`, `cell_type` (code, markdown, or raw), `kind` (match or context), the full `source`,
-    `matches` as matching `SearchLine`s, and `nbdev` (`metadata.nbdev` directives dict). Display is `path:cell_id[directives]:source`,
-    with `-` in place of the last colon on context rows. Newline runs display as ¶, keeping indentation. `maxlen` limits the displayed
-    source, not the stored `source`."""
+    Fields: `path`, `cell_index`, `cell_id`, `cell_type` (code, markdown, or raw), `kind` (match or context), the full `source`, `matches` as matching `SearchLine`s, and `nbdev` (`metadata.nbdev` directives dict). Display is `path:cell_id[directives]:source`, with `-` in place of the last colon on context rows. Newline runs display as ¶, keeping indentation. `maxlen` limits the displayed source, not the stored `source`."""
     def __init__(self, path, cell_index, cell_id, cell_type, kind, source, matches, maxlen=MAXLEN, nbdev=None):
         self.path,self.cell_index,self.cell_id = path,cell_index,cell_id
         self.cell_type,self.kind,self.source,self.matches,self.maxlen = cell_type,kind,source,matches,maxlen
@@ -104,11 +101,7 @@ def nbrg(
 ):
     """Search `.ipynb` cell sources under `root` in parallel, returning matched cells, paths, or a count.
 
-    Only cell sources are searched, never metadata or outputs. Backreferences and lookaround are line-local by default.
-    `multiline=True` allows matching across lines within a cell, never across cells; `^` and `$` still anchor individual lines.
-    Compilation or backtracking-limit failures raise `ValueError`; timeouts cannot interrupt an in-progress regex evaluation.
-    Metadata `nbdev` directives display as a bracket tag after the cell id (e.g. `nb.ipynb:c1[export]:…`).
-    A match preview starts at the first matched line and marks omitted earlier lines as `…[Ln]` (1-based), keeping any leading
+    Only cell sources are searched, never metadata or outputs. Backreferences and lookaround are line-local by default. `multiline=True` allows matching across lines within a cell, never across cells; `^` and `$` still anchor individual lines. Compilation or backtracking-limit failures raise `ValueError`; timeouts cannot interrupt an in-progress regex evaluation. Metadata `nbdev` directives display as a bracket tag after the cell id (e.g. `nb.ipynb:c1[export]:…`). A match preview starts at the first matched line and marks omitted earlier lines as `…[Ln]` (1-based), keeping any leading
     `#|` directive line as in `#| export…[L4]needle here`."""
     assert not (count and max_results), "count and max_results are mutually exclusive"
     assert not (count and timeout_ms is not None), "count and timeout_ms are mutually exclusive"

@@ -72,10 +72,7 @@ pub struct CellRefs {
     pub tools: Vec<String>,
 }
 
-/// The sigil references in `cell`, an nbformat cell. A prompt cell has `solveit_ai: true` in its metadata.
-/// `vars` and `cmds` come from a prompt cell's source. `tools` comes from the source of a prompt or Markdown cell.
-/// For every other cell, `tools` comes from the `text/markdown` data of its `display_data` and `execute_result` outputs.
-/// A prompt cell's outputs are never read.
+/// The sigil references in `cell`, an nbformat cell. A prompt cell has `solveit_ai: true` in its metadata. `vars` and `cmds` come from a prompt cell's source. `tools` comes from the source of a prompt or Markdown cell. For every other cell, `tools` comes from the `text/markdown` data of its `display_data` and `execute_result` outputs. A prompt cell's outputs are never read.
 pub fn cell_refs(cell: &Value) -> CellRefs {
     let src = nb_text(&cell["source"]);
     let prompt = cell["metadata"]["solveit_ai"] == true;

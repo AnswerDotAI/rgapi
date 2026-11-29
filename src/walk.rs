@@ -17,9 +17,7 @@ use crate::{RegexMatcher, RgApiError};
 /// Where to walk and which paths to keep. `FindOptions`, `RgOptions` and `NbOptions` each hold one.
 #[derive(Debug, Clone)]
 pub struct WalkOptions {
-    /// Directories or files to walk. Result paths are relative to the base of the roots. Filters match the same relative paths.
-    /// A directory root is its own base. A file root, or a link root that is not followed, has its parent as its base.
-    /// Several roots use the common ancestor of their bases. A path under more than one root appears once.
+    /// Directories or files to walk. Result paths are relative to the base of the roots. Filters match the same relative paths. A directory root is its own base. A file root, or a link root that is not followed, has its parent as its base. Several roots use the common ancestor of their bases. A path under more than one root appears once.
     pub roots: Vec<PathBuf>,
     pub includes: Vec<String>,
     pub excludes: Vec<String>,
@@ -68,8 +66,7 @@ pub type FindIter = StreamIter<PathBuf>;
 
 pub fn find_iter(opts: &FindOptions) -> Result<FindIter, RgApiError> { find_iter_with(opts, false) }
 
-/// Like `find_iter`, except that `walk_root_links` walks a root link to a directory instead of returning the link.
-/// Paths under that root are reported under the link.
+/// Like `find_iter`, except that `walk_root_links` walks a root link to a directory instead of returning the link. Paths under that root are reported under the link.
 pub fn find_iter_with(opts: &FindOptions, walk_root_links: bool) -> Result<FindIter, RgApiError> {
     let walk = &opts.walk;
     let (roots, base) = resolve_roots(walk, false, walk_root_links)?;
@@ -103,10 +100,7 @@ impl<T> StreamIter<T> {
 
     pub fn cancel_flag(&self) -> Arc<AtomicBool> { self.cancel.clone() }
 
-    /// Cancel and wait for the walk's workers to finish. Drain queued sends before
-    /// joining so a full result channel cannot deadlock shutdown. Unlike Drop,
-    /// this guarantees no background walk remains when it returns. Filesystem
-    /// calls already in progress must return first; run this off an async executor.
+    /// Cancel and wait for the walk's workers to finish. Drain queued sends before joining so a full result channel cannot deadlock shutdown. Unlike Drop, this guarantees no background walk remains when it returns. Filesystem calls already in progress must return first; run this off an async executor.
     pub fn cancel_and_join(mut self) -> Result<(), RgApiError> {
         self.cancel();
         while self.rx.recv().is_ok() {}

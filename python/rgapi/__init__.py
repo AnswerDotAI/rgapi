@@ -19,8 +19,7 @@ def compile(
 ) -> Regex:
     """Compile a line-oriented fancy-regex matcher, supporting backreferences and lookaround.
 
-    `is_match` and `finditer` search each line independently; match offsets are UTF-8 bytes.
-    Compilation or backtracking-limit failures raise `ValueError`."""
+    `is_match` and `finditer` search each line independently; match offsets are UTF-8 bytes. Compilation or backtracking-limit failures raise `ValueError`."""
     return _core.compile(pattern, case_sensitive=case_sensitive, smart_case=smart_case)
 
 class _Results(list):
@@ -47,8 +46,7 @@ def _hsize(n):
 class PathResults(_Results):
     """Absolute `Path` objects with root-relative plain and `ls -l`-style displays.
 
-    The display is an ls-style table capped at `MAX_REPR` names. `str(res)` gives one root-relative name per line, and `list(res)`
-    the absolute Paths. Slices keep the display root and completion status."""
+    The display is an ls-style table capped at `MAX_REPR` names. `str(res)` gives one root-relative name per line, and `list(res)` the absolute Paths. Slices keep the display root and completion status."""
     def __init__(self, paths=(), root=".", show_target=False):
         self.root,self.show_target = Path(root).absolute(),show_target
         super().__init__(self.root/p for p in paths)
@@ -305,14 +303,9 @@ def rg(
 ):
     """Search files and return `SearchResults`, matched paths, or match counts; `lnhashs=True` shows exhash-style addresses.
 
-    Patterns support backreferences and lookaround, confined to individual lines. Compilation or backtracking-limit failures
-    raise `ValueError`. Timeouts request cancellation but do not interrupt a regex evaluation already in progress.
+    Patterns support backreferences and lookaround, confined to individual lines. Compilation or backtracking-limit failures raise `ValueError`. Timeouts request cancellation but do not interrupt a regex evaluation already in progress.
 
-    `summary=True` returns one `SearchBlock` per block of lines separated by blank or whitespace-only lines, however many matches
-    it holds, and `context` then counts blocks. Summary mode can't combine with `paths` or `count`, and with `lnhashs=True` shows
-    each block's boundary addresses. `^` and `$` anchor each line, and a line ends at LF or CRLF. Patterns containing a newline or
-    carriage return are rejected. Row `path` fields are labels relative to the root, or to the common ancestor of several roots.
-    Each row has `asdict()`. A symlink named as `root` is followed."""
+    `summary=True` returns one `SearchBlock` per block of lines separated by blank or whitespace-only lines, however many matches it holds, and `context` then counts blocks. Summary mode can't combine with `paths` or `count`, and with `lnhashs=True` shows each block's boundary addresses. `^` and `$` anchor each line, and a line ends at LF or CRLF. Patterns containing a newline or carriage return are rejected. Row `path` fields are labels relative to the root, or to the common ancestor of several roots. Each row has `asdict()`. A symlink named as `root` is followed."""
     _rg_checks(paths, count, max_results, timeout_ms, summary)
     before_context, after_context = _context(context, before_context, after_context)
     w = _walk(root, **kwargs)
