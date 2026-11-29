@@ -33,11 +33,23 @@ impl<'a, 'py> FromPyObject<'a, 'py> for WalkOptions {
     }
 }
 
+/// One matched or context source line returned by `rg`, `rg_iter`, `rgstr`, `search_text`, or `search_path`.
 #[pyclass(name = "SearchLine", eq)]
 #[derive(Clone)]
 struct SearchLinePy {
-    #[pyo3(get)] kind: String, #[pyo3(get)] path: String, #[pyo3(get)] line_number: u64, #[pyo3(get)] lnhash: String, #[pyo3(get)] line: String, #[pyo3(get)]
-    matches: Vec<(usize, usize)>, display_lnhash: bool
+    /// Row role: `'match'`, `'before'`, `'after'`, or `'context'`.
+    #[pyo3(get)] kind: String,
+    /// Relative path label for the file (empty for `rgstr`).
+    #[pyo3(get)] path: String,
+    /// 1-based line number in the file.
+    #[pyo3(get)] line_number: u64,
+    /// Hash-verified `lineno|hash|` address compatible with `exhash`.
+    #[pyo3(get)] lnhash: String,
+    /// Line text without a trailing newline.
+    #[pyo3(get)] line: String,
+    /// UTF-8 byte `(start, end)` match spans on `'match'` rows (empty on context rows).
+    #[pyo3(get)] matches: Vec<(usize, usize)>,
+    display_lnhash: bool,
 }
 impl PartialEq for SearchLinePy {
     fn eq(&self, other: &Self) -> bool {
@@ -55,6 +67,7 @@ fn preview(text: &str, width: usize) -> String {
 
 #[pymethods]
 impl SearchLinePy {
+    /// Return this row's fields (`kind`, `path`, `line_number`, `lnhash`, `line`, `matches`) as a plain `dict`.
     fn asdict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
         let dict = PyDict::new(py);
         dict.set_item("kind", &self.kind)?;
@@ -84,6 +97,7 @@ impl SearchLinePy {
         Ok(())
     }
 }
+/// Lazy iterator of `SearchLine` rows returned by `rg_iter`.
 #[pyclass(name = "RgIter", unsendable)]
 struct RgIterPy { inner: RgIter, display_lnhash: bool }
 #[pymethods]
@@ -93,6 +107,7 @@ impl RgIterPy {
         let display_lnhash = slf.display_lnhash;
         Ok(next_stream_py(py, &mut slf.inner)?.map(|l| search_line_py(l, display_lnhash)))
     }
+    /// Stop the background Rust search worker early without exhausting the iterator.
     fn cancel(&self) { self.inner.cancel(); }
     fn __repr__(&self) -> String { "RgIter(SearchLine stream)".to_string() }
     fn __str__(&self) -> String { self.__repr__() }
@@ -150,15 +165,27 @@ fn collect_stream_py<T: Send, P>(py: Python<'_>, mut iter: StreamIter<T>, conv: 
         }
     }
 }
+/// Compiled line-oriented fancy-regex matcher supporting backreferences and lookaround.
 #[pyclass(name = "Regex")]
 #[derive(Clone)]
-struct RegexPy { #[pyo3(get)] pattern: String, #[pyo3(get)] case_sensitive: Option<bool>, #[pyo3(get)] smart_case: bool, matcher: rgapi::RegexMatcher }
+struct RegexPy {
+    /// Original pattern string.
+    #[pyo3(get)] pattern: String,
+    /// Explicit case sensitivity override (`None` delegates to `smart_case`).
+    #[pyo3(get)] case_sensitive: Option<bool>,
+    /// `True` when smart-case matching is enabled.
+    #[pyo3(get)] smart_case: bool,
+    matcher: rgapi::RegexMatcher,
+}
 #[pymethods]
 impl RegexPy {
+    /// Compile `pattern` into a reusable `Regex` matcher.
     #[new]
     #[pyo3(signature = (pattern, case_sensitive=None, smart_case=false))]
     fn new(pattern: String, case_sensitive: Option<bool>, smart_case: bool) -> PyResult<Self> { compile_regex_py(pattern, case_sensitive, smart_case) }
+    /// Return `True` if any line in `text` matches this pattern.
     fn is_match(&self, text: &str) -> PyResult<bool> { self.matcher.is_match(text.as_bytes()).map_err(|e| PyValueError::new_err(e.to_string())) }
+    /// Return UTF-8 byte `(start, end)` match spans across `text`.
     fn finditer(&self, text: &str) -> PyResult<Vec<(usize, usize)>> {
         spans_for(&self.matcher, text.as_bytes()).map(|spans| spans.into_iter().map(|m| (m.start, m.end)).collect())
             .map_err(|e| PyValueError::new_err(e.to_string()))
