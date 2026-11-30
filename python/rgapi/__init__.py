@@ -478,13 +478,14 @@ Regex = _core.Regex
 
 
 
-from .block import BlockResults, SearchBlock, _block_post
+from .block import *
+from .block import _block_post
 """## Notebook search
 
 Re-exported from `rgapi.nb` for convenience (`nbrg`, `nbrg_iter`, `nbrga`, `nbrga_iter`).
 """
 
 
-from .nb import NbCell, NbResults, nbrg, nbrg_iter, nbrga, nbrga_iter, search_nb
+from .nb import *
 
 __all__ = ["fd", "ls", "fd_iter", "rg", "rg_iter", "compile", "search_text", "rgstr", "search_path", "fda", "fda_iter", "rga", "rga_iter", "PathResults", "SearchResults", "SearchLine", "RgIter", "Regex", "nbrg", "nbrg_iter", "nbrga", "nbrga_iter"]
