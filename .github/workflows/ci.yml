@@ -16,7 +16,6 @@ jobs:
         with:
           r2-url: ${{ secrets.SCCACHE_R2 }}
       - uses: AnswerDotAI/workflows/setup-uv@master
-      - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
       - run: cargo test --release

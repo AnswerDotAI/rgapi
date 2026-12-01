@@ -29,7 +29,7 @@ Documentation = "https://AnswerDotAI.github.io/rgapi/"
 [project.entry-points.pyskills]
 rgapi = "rgapi.skill"
 
-[project.entry-points.nbdev]
+[project.entry-points.fastship]
 rgapi = "rgapi._modidx:d"
 
 [project.entry-points.fastaudit_safe_native]
