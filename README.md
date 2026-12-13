@@ -173,9 +173,9 @@ In summary mode, `before_context`, `after_context`, and `context` count neighbou
 
 ## Notebooks
 
-`nbrg` searches cell source in Jupyter `.ipynb` files and returns matching cells. Each result identifies the cell by its nbformat cell/message id, which stays stable across edits.
+`nbrg` searches cell sources and prompt replies in Jupyter `.ipynb` files and returns matching cells. Each result identifies the cell by its nbformat cell/message id, which stays stable across edits.
 
-Plain `rg` searches escaped notebook JSON, including outputs and metadata. Its line numbers refer to that JSON file. `nbrg` searches the reconstructed cell source and identifies the cell you would edit.
+Plain `rg` searches escaped notebook JSON, including outputs and metadata. Its line numbers refer to that JSON file. `nbrg` identifies the cell you would edit. It skips metadata and outputs other than prompt replies.
 
 ```python
 from rgapi import nbrg
@@ -196,7 +196,7 @@ cell_index   0-based position of the cell in the notebook
 cell_id      nbformat cell id (falls back to the cell index for notebooks without ids)
 cell_type    'code', 'markdown', or 'raw'
 kind         'match' or 'context'
-source       full cell source
+source       full cell source, including a prompt's reply
 matches      list of SearchLine rows for the matched lines within the cell
 nbdev        dict of metadata.nbdev directives (empty if none)
 ```
@@ -217,7 +217,9 @@ A matching cell's display starts at its first matched line. Earlier lines are re
 - `count=True` returns the number of matching cells.
 - `timeout_ms` applies a deadline with the same `stop_reason` values as `rg`.
 
-The parser reads only each cell's `id`, `cell_type`, `source`, and `metadata.nbdev`. It skips outputs and all other metadata without loading embedded images or plots. `search_nb(pattern, path, ...)` searches a single notebook file in the same way. `nbrg` skips a `.ipynb` file that isn't valid JSON and issues a `RuntimeWarning` naming the file and the parse error. `search_nb` raises `ValueError` for such a file.
+For a prompt cell (`metadata.solveit_ai: true`), `nbrg` appends a newline and the first `text/markdown` reply from a `display_data` or `execute_result` output to the cell source. A match in either the question or the reply returns the cell once. Line numbers count from the start of the source, including the `%%prompt` line.
+
+The parser skips embedded images and plots. `search_nb(pattern, path, ...)` searches one notebook with the same rules. For invalid JSON, `nbrg` skips the file and issues a `RuntimeWarning` naming the file and parse error. `search_nb` raises `ValueError`.
 
 `rgapi-nbrg` exposes notebook search without requiring a Python kernel:
 

@@ -92,31 +92,46 @@ pub struct NbOptions {
 
 /// One emitted cell (a match, or context for a match).
 pub struct NbCell {
-    pub path: String,
-    pub cell_index: usize,
-    pub cell_id: String,
-    pub cell_type: String,
+    pub path: String, pub cell_index: usize, pub cell_id: String, pub cell_type: String,
     pub kind: &'static str, // "match" | "context"
-    pub source: String,
-    pub matches: Vec<SearchLine>,
-    pub nbdev: BTreeMap<String, String>,
+    /// Cell source, followed for prompts by a newline and the Markdown reply if present.
+    pub source: String, pub matches: Vec<SearchLine>, pub nbdev: BTreeMap<String, String>,
 }
 
-// Lean notebook model: only id, cell_type, source, and metadata.nbdev; outputs and other metadata
-// are skipped by serde without being allocated, which is the whole memory win over Python JSON parsing.
+// Deserialize only the fields used for search and display. In particular, skip embedded images and plots.
 #[derive(Deserialize)]
 struct RawNb { #[serde(default)] cells: Vec<RawCell> }
 
 #[derive(Deserialize, Default)]
-struct RawMeta { #[serde(default)] nbdev: Value }
+#[serde(default)]
+struct RawMeta { nbdev: Value, solveit_ai: bool }
+
+#[derive(Deserialize)]
+struct RawData { #[serde(rename = "text/markdown")] markdown: Option<Source> }
+
+#[derive(Deserialize)]
+struct RawOutput { #[serde(default)] output_type: String, data: Option<RawData> }
 
 #[derive(Deserialize)]
 struct RawCell {
-    #[serde(default)] id: Option<Value>, #[serde(default)] cell_type: Option<String>, #[serde(default)] source: Source, #[serde(default)]
-    metadata: Option<RawMeta>
+    id: Option<Value>, cell_type: Option<String>, metadata: Option<RawMeta>, #[serde(default)] source: Source, #[serde(default)] outputs: Vec<RawOutput>
 }
 
 impl RawCell {
+    fn text(&self) -> String {
+        let mut text = self.source.text();
+        if self.metadata.as_ref().is_some_and(|m| m.solveit_ai) {
+            let mut rich = self.outputs.iter().filter(|o| matches!(o.output_type.as_str(), "display_data" | "execute_result"));
+            if let Some(reply) = rich.find_map(|o| o.data.as_ref()?.markdown.as_ref()) {
+                let reply = reply.text();
+                if !reply.is_empty() {
+                    text.push('\n');
+                    text.push_str(&reply);
+                }
+            }
+        }
+        text
+    }
     fn id_string(&self, index: usize) -> String { match &self.id { Some(Value::String(s)) => s.clone(), Some(v) => v.to_string(), None => index.to_string() } }
     fn nbdev_meta(&self) -> BTreeMap<String, String> {
         let Some(Value::Object(map)) = self.metadata.as_ref().map(|m| &m.nbdev) else { return BTreeMap::new(); };
@@ -146,7 +161,7 @@ fn process_file(disp: String, nb: RawNb, matcher: &RegexMatcher, cell_context: u
     let mut info = Vec::with_capacity(n);
     let mut matched: Vec<(usize, Vec<SearchLine>)> = Vec::new();
     for (i, cell) in nb.cells.iter().enumerate() {
-        let src = cell.source.text();
+        let src = cell.text();
         let hits = search_text(disp.clone(), &src, matcher.clone(), 0, 0, multiline)?;
         if !hits.is_empty() { matched.push((i, hits)); }
         info.push((cell.id_string(i), cell.cell_type.clone().unwrap_or_default(), src));

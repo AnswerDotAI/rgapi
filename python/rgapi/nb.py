@@ -1,6 +1,6 @@
-"""Notebook-aware search: run `rg`-style parallel search over `.ipynb` cell sources.
+"""Notebook-aware search: run `rg`-style parallel search over `.ipynb` cell sources and prompt replies.
 
-`nbrg` searches `.ipynb` cell sources in parallel and returns `NbCell` rows with stable cell IDs, cell types, and `nbdev` directives instead of escaped JSON lines. Outputs and cell metadata are never searched. Invalid regexes or backtracking failures raise `ValueError`, and unreadable or unparseable notebooks are skipped with a `RuntimeWarning`.
+`nbrg` searches `.ipynb` cell sources in parallel and returns `NbCell` rows with stable cell IDs, cell types, and `nbdev` directives instead of escaped JSON lines. Search includes prompt replies but skips all other outputs and metadata. Invalid regexes or backtracking failures raise `ValueError`, and unreadable or unparseable notebooks are skipped with a `RuntimeWarning`.
 
 ```python
 nbrg(r"@patch", root="nbs", cell_context=1)
@@ -45,9 +45,9 @@ def nbrg(
     maxlen:int=MAXLEN, # Maximum source characters per displayed cell
     **kwargs
 ):
-    """Search `.ipynb` cell sources under `root` in parallel, returning matched cells, paths, or a count.
+    """Search `.ipynb` cell sources and prompt replies under `root` in parallel, returning matched cells, paths, or a count.
 
-    Only cell sources are searched, never metadata or outputs. Backreferences and lookaround are line-local by default. `multiline=True` allows matching across lines within a cell, never across cells; `^` and `$` still anchor individual lines. Compilation or backtracking-limit failures raise `ValueError`; timeouts cannot interrupt an in-progress regex evaluation. Metadata `nbdev` directives display as a bracket tag after the cell id (e.g. `nb.ipynb:c1[export]:…`). A match preview starts at the first matched line and marks omitted earlier lines as `…[Ln]` (1-based), keeping any leading `#|` directive line as in `#| export…[L4]needle here`."""
+    For each `solveit_ai` cell, `source` includes the prompt's first Markdown reply after a newline. Other outputs and metadata are not searched. Backreferences and lookaround are line-local by default. `multiline=True` allows matching across lines within a cell, never across cells; `^` and `$` still anchor individual lines. Compilation or backtracking-limit failures raise `ValueError`; timeouts cannot interrupt an in-progress regex evaluation. Metadata `nbdev` directives display as a bracket tag after the cell id (e.g. `nb.ipynb:c1[export]:…`). A match preview starts at the first matched line and marks omitted earlier lines as `…[Ln]` (1-based), keeping any leading `#|` directive line as in `#| export…[L4]needle here`."""
     assert not (count and max_results), "count and max_results are mutually exclusive"
     assert not (count and timeout_ms is not None), "count and timeout_ms are mutually exclusive"
     assert not (paths and count), "paths and count are mutually exclusive"
@@ -67,7 +67,7 @@ def nbrg_iter(
     maxlen:int=MAXLEN, # Maximum source characters per displayed cell
     **kwargs
 ):
-    "Search `.ipynb` cell sources lazily, yielding `NbCell` rows as they are found."
+    "Search `.ipynb` cell sources and prompt replies lazily, yielding `NbCell` rows as they are found."
     it = _core.nb_iter(_walk(root, ext="ipynb", **kwargs), pattern, case_sensitive, smart_case, cell_context, multiline)
     return (_row_to_cell(row, maxlen) for row in it)
 
@@ -129,7 +129,7 @@ def search_nb(
     display_path:str|Path|None=None, # Path stored in results; defaults to `path`
     maxlen:int=MAXLEN,                # Maximum source characters per displayed cell
 ) -> NbResults:
-    "Search one `.ipynb` file's cell sources with line-local backreferences and lookaround, returning matched cells."
+    "Search one `.ipynb` file's cell sources and prompt replies with line-local backreferences and lookaround, returning matched cells."
     disp = _display_path(path if display_path is None else display_path)
     rows = _core.nb_search_file(pattern, _fs_path(path), disp, case_sensitive=case_sensitive,
         smart_case=smart_case, cell_context=cell_context, multiline=False)
@@ -139,7 +139,7 @@ def search_nb(
 class NbCell:
     """A notebook cell that matched (or provides context for) a search.
 
-    Fields: `path`, `cell_index`, `cell_id`, `cell_type` (code, markdown, or raw), `kind` (match or context), the full `source`, `matches` as matching `SearchLine`s, and `nbdev` (`metadata.nbdev` directives dict). Display is `path:cell_id[directives]:source`, with `-` in place of the last colon on context rows. Newline runs display as ¶, keeping indentation. `maxlen` limits the displayed source, not the stored `source`."""
+    Fields: `path`, `cell_index`, `cell_id`, `cell_type` (code, markdown, or raw), `kind` (match or context), the searched `source` (including a prompt's reply), `matches` as matching `SearchLine`s, and `nbdev` (`metadata.nbdev` directives dict). Display is `path:cell_id[directives]:source`, with `-` in place of the last colon on context rows. Newline runs display as ¶, keeping indentation. `maxlen` limits the displayed source, not the stored `source`."""
     def __init__(
         self,
         path:str,          # Relative path label for the notebook
@@ -147,7 +147,7 @@ class NbCell:
         cell_id:str,       # Stable notebook cell ID
         cell_type:str,     # Cell type: `'code'`, `'markdown'`, or `'raw'`
         kind:str,          # `'match'` or `'context'`
-        source:str,        # Full source text of the cell
+        source:str,        # Full cell source, including a prompt's reply
         matches:list,      # Matching `SearchLine` rows within this cell
         maxlen:int=MAXLEN, # Maximum source characters shown in `str()`
         nbdev:dict=None,   # Optional `metadata.nbdev` directives dict

@@ -48,8 +48,7 @@ struct SearchLinePy {
     /// Line text without a trailing newline.
     #[pyo3(get)] line: String,
     /// UTF-8 byte `(start, end)` match spans on `'match'` rows (empty on context rows).
-    #[pyo3(get)] matches: Vec<(usize, usize)>,
-    display_lnhash: bool,
+    #[pyo3(get)] matches: Vec<(usize, usize)>, display_lnhash: bool,
 }
 impl PartialEq for SearchLinePy {
     fn eq(&self, other: &Self) -> bool {
@@ -174,8 +173,7 @@ struct RegexPy {
     /// Explicit case sensitivity override (`None` delegates to `smart_case`).
     #[pyo3(get)] case_sensitive: Option<bool>,
     /// `True` when smart-case matching is enabled.
-    #[pyo3(get)] smart_case: bool,
-    matcher: rgapi::RegexMatcher,
+    #[pyo3(get)] smart_case: bool, matcher: rgapi::RegexMatcher,
 }
 #[pymethods]
 impl RegexPy {

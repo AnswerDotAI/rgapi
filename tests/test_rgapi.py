@@ -420,18 +420,21 @@ def test_notebook_backreferences(tmp_path):
     assert nbrg(r"(foo)\s+\1", p, multiline=True)[0].matches[0].matches == [(0, 7)]
 
 
-def test_nbrg_source_only_with_cells(tmp_path):
+def test_nbrg_cell_sources_and_prompt_replies(tmp_path):
     from rgapi import nbrg
+    out = dict(output_type="display_data", data={"text/markdown": ["Answer:\n", "foo"]}, metadata={})
     write_nb(tmp_path / "nb.ipynb", [
         _cell("code", ["import os\n", "def foo():\n", "    return 1\n"], cid="c1",
             outputs=[dict(output_type="stream", name="stdout", text=["foo ran\n"])]),
-        _cell("code", ["print('hi')\n"], cid="c2",
-            outputs=[dict(output_type="stream", name="stdout", text=["foo in output\n"])]),
+        _cell("code", "print('hi')", cid="c2", outputs=[out]),
         _cell("markdown", ["# Title\n", "use foo here\n"], cid="m1"),
+        _cell("code", "%%prompt\nQuestion?", cid="p1", metadata={"solveit_ai": True}, outputs=[out]),
     ])
     res = nbrg("foo", str(tmp_path))
-    # c2 has 'foo' only in its output, so source-only search must skip it
-    assert {c.cell_id for c in res} == {"c1", "m1"}
+    assert {c.cell_id for c in res} == {"c1", "m1", "p1"}
+    prompt = next(c for c in res if c.cell_id == "p1")
+    assert prompt.source == "%%prompt\nQuestion?\nAnswer:\nfoo"
+    assert [m.line_number for m in prompt.matches] == [4]
     c1 = next(c for c in res if c.cell_id == "c1")
     assert c1.cell_type == "code" and c1.kind == "match"
     assert [m.line_number for m in c1.matches] == [2]

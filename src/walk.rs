@@ -18,21 +18,9 @@ use crate::{RegexMatcher, RgApiError};
 #[derive(Debug, Clone)]
 pub struct WalkOptions {
     /// Directories or files to walk. Result paths are relative to the base of the roots. Filters match the same relative paths. A directory root is its own base. A file root, or a link root that is not followed, has its parent as its base. Several roots use the common ancestor of their bases. A path under more than one root appears once.
-    pub roots: Vec<PathBuf>,
-    pub includes: Vec<String>,
-    pub excludes: Vec<String>,
-    pub exts: Vec<String>,
-    pub path_re: Option<String>,
-    pub skip_path_re: Option<String>,
-    pub skip_dirs: Vec<String>,
-    pub skip_dir_re: Option<String>,
-    pub hidden: bool,
-    pub ignore: bool,
-    pub max_depth: Option<usize>,
-    pub min_depth: Option<usize>,
-    pub max_filesize: Option<u64>,
-    pub follow_links: bool,
-    pub same_file_system: bool,
+    pub roots: Vec<PathBuf>, pub includes: Vec<String>, pub excludes: Vec<String>, pub exts: Vec<String>, pub path_re: Option<String>,
+    pub skip_path_re: Option<String>, pub skip_dirs: Vec<String>, pub skip_dir_re: Option<String>, pub hidden: bool, pub ignore: bool,
+    pub max_depth: Option<usize>, pub min_depth: Option<usize>, pub max_filesize: Option<u64>, pub follow_links: bool, pub same_file_system: bool,
 }
 
 impl Default for WalkOptions {
@@ -45,13 +33,9 @@ impl Default for WalkOptions {
 
 #[derive(Debug, Clone)]
 pub struct FindOptions {
-    pub walk: WalkOptions,
-    pub pattern: Option<String>,
-    pub files: bool,
-    pub dirs: bool,
+    pub walk: WalkOptions, pub pattern: Option<String>, pub files: bool, pub dirs: bool,
     /// Return special entries (FIFOs, sockets, devices) so callers can handle or reject them.
-    pub special_files: bool,
-    pub panic_probe: bool,
+    pub special_files: bool, pub panic_probe: bool,
 }
 
 impl Default for FindOptions {
