@@ -14,15 +14,9 @@ use crate::{RgApiError, compile_regex};
 
 /// One blank-line-delimited block containing a match, or context for one.
 pub struct SearchBlock {
-    pub path: String,
-    pub block_index: usize,
-    pub start_line: u64,
-    pub end_line: u64,
-    pub start_lnhash: String,
-    pub end_lnhash: String,
+    pub path: String, pub block_index: usize, pub start_line: u64, pub end_line: u64, pub start_lnhash: String, pub end_lnhash: String,
     pub kind: &'static str, // "match" | "context"
-    pub source: String,
-    pub matches: Vec<SearchLine>,
+    pub source: String, pub matches: Vec<SearchLine>,
 }
 
 struct BlockInfo { start_line: u64, end_line: u64, source: String }
