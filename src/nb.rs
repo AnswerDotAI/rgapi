@@ -152,8 +152,8 @@ impl Source {
 
 /// The notebook at `path`. A file that can't be read, or parsed as a notebook, gives a skipped error naming `path`.
 fn notebook(path: &Path) -> Result<RawNb, RgApiError> {
-    let bytes = fs::read(path).map_err(|err| RgApiError::unreadable(path, err))?;
-    serde_json::from_slice(&bytes).map_err(|err| RgApiError::unreadable(path, err))
+    let bytes = fs::read(path).map_err(|err| RgApiError::unreadable(path, &err))?;
+    serde_json::from_slice(&bytes).map_err(|err| RgApiError::skipped(format!("{}: {err}", path.display()), false))
 }
 
 fn process_file(disp: String, nb: RawNb, matcher: &RegexMatcher, cell_context: usize, multiline: bool) -> Result<Vec<NbCell>, RgApiError> {

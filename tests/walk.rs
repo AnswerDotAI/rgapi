@@ -81,3 +81,24 @@ fn collect_timeout_honors_deadline() {
     assert!(got.is_empty());
     assert!(timed_out);
 }
+
+#[test]
+#[cfg(unix)]
+fn permission_denied_is_distinguished_from_other_errors() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("rgapi-perm-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("locked")).unwrap();
+    fs::set_permissions(dir.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+    let opts = |r| FindOptions { walk: WalkOptions { roots: vec![r], ignore: false, ..Default::default() }, ..Default::default() };
+    let walk = fs::read_dir(dir.join("locked")).is_err().then(|| {
+        (rgapi::find_iter(&opts(dir.clone())).map(|it| it.collect::<Vec<_>>()),
+            rgapi::find_iter(&opts(dir.clone())).and_then(|it| it.skip_denied().collect_timeout(Some(5_000))))
+    });
+    let _ = (fs::set_permissions(dir.join("locked"), fs::Permissions::from_mode(0o755)), fs::remove_dir_all(&dir));
+    if let Some((res, skipped)) = walk {
+        assert!(res.unwrap().iter().any(|r| matches!(r, Err(e) if e.is_skipped() && e.is_permission_denied())));
+        assert!(!skipped.unwrap().1);
+    }
+    assert!(!rgapi::find_iter(&opts(dir.join("missing"))).err().unwrap().is_permission_denied());
+}

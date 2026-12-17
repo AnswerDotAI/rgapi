@@ -78,7 +78,7 @@ fn block_entry(
     if !ft.is_file() { return Ok(Vec::new()); }
     let rel = rel_path(base, path);
     if !filters.path_allowed(Path::new(&rel))? { return Ok(Vec::new()); }
-    let bytes = fs::read(path).map_err(|err| RgApiError::unreadable(path, err))?;
+    let bytes = fs::read(path).map_err(|err| RgApiError::unreadable(path, &err))?;
     process_file(rel, &bytes, matcher, before_context, after_context)
 }
 

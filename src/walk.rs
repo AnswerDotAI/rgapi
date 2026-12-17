@@ -75,10 +75,15 @@ pub fn find_iter_with(opts: &FindOptions, walk_root_links: bool) -> Result<FindI
     }))
 }
 
-pub struct StreamIter<T> { rx: mpsc::Receiver<Result<T, RgApiError>>, cancel: Arc<AtomicBool>, worker: Option<JoinHandle<()>> }
+pub struct StreamIter<T> { rx: mpsc::Receiver<Result<T, RgApiError>>, cancel: Arc<AtomicBool>, worker: Option<JoinHandle<()>>, skip_denied: bool }
 
 impl<T> StreamIter<T> {
-    pub fn new(rx: mpsc::Receiver<Result<T, RgApiError>>, cancel: Arc<AtomicBool>, worker: Option<JoinHandle<()>>) -> Self { Self { rx, cancel, worker } }
+    pub fn new(rx: mpsc::Receiver<Result<T, RgApiError>>, cancel: Arc<AtomicBool>, worker: Option<JoinHandle<()>>) -> Self {
+        Self { rx, cancel, worker, skip_denied: false }
+    }
+
+    /// Ignore `PermissionDenied` walk and read errors yielded by this iterator.
+    pub fn skip_denied(mut self) -> Self { self.skip_denied = true; self }
 
     pub fn cancel(&self) { self.cancel.store(true, Ordering::Relaxed); }
 
@@ -103,8 +108,8 @@ impl<T> StreamIter<T> {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() { return Ok((res, true)); }
             match self.next_timeout(left) {
-                Ok(Ok(item)) => res.push(item), Ok(Err(err)) => return Err(err), Err(RecvTimeoutError::Disconnected) => return Ok((res, false)),
-                Err(RecvTimeoutError::Timeout) => return Ok((res, true))
+                Ok(Ok(item)) => res.push(item), Ok(Err(err)) if self.skip_denied && err.is_permission_denied() => {} Ok(Err(err)) => return Err(err),
+                Err(RecvTimeoutError::Disconnected) => return Ok((res, false)), Err(RecvTimeoutError::Timeout) => return Ok((res, true))
             }
         }
     }
@@ -112,7 +117,11 @@ impl<T> StreamIter<T> {
 
 impl<T> Iterator for StreamIter<T> {
     type Item = Result<T, RgApiError>;
-    fn next(&mut self) -> Option<Self::Item> { self.rx.recv().ok() }
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            match self.rx.recv().ok()? { Err(err) if self.skip_denied && err.is_permission_denied() => continue, item => return Some(item) }
+        }
+    }
 }
 
 impl<T> Drop for StreamIter<T> { fn drop(&mut self) { self.cancel(); } }
@@ -145,7 +154,7 @@ where T: Send + 'static, F: Fn(Result<DirEntry, ignore::Error>, &Path, &PathFilt
             });
         }
     });
-    StreamIter { rx, cancel, worker: Some(worker) }
+    StreamIter { rx, cancel, worker: Some(worker), skip_denied: false }
 }
 
 fn find_entry(
@@ -189,13 +198,21 @@ fn find_matches(path: &Path, filters: &PathFilters, pattern: Option<&RegexMatche
 // the flags affect only the root itself.
 fn file_root_flags(root: &Path, ignore: bool, hidden: bool) -> (bool, bool) { if root.is_file() { (false, true) } else { (ignore, hidden) } }
 
+fn is_perm_denied(err: &ignore::Error) -> bool {
+    match err {
+        ignore::Error::Partial(errs) => !errs.is_empty() && errs.iter().all(is_perm_denied),
+        ignore::Error::WithPath { err, .. } | ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => is_perm_denied(err),
+        ignore::Error::Io(e) => e.kind() == std::io::ErrorKind::PermissionDenied, _ => false
+    }
+}
+
 // At the max_depth cap the walker opens directories it will never descend into
 // (readdir precedes the depth check in `ignore`), so permission failures there are
 // harmless: skip them silently (None). Report every other walk error as a skipped path (Some).
 pub(crate) fn entry_err(err: ignore::Error, max_depth: Option<usize>) -> Option<RgApiError> {
     let at_cap = max_depth.is_some_and(|m| err.depth().is_some_and(|d| d >= m));
-    let denied = err.io_error().is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
-    if at_cap && denied { None } else { Some(RgApiError::skipped(err)) }
+    let denied = is_perm_denied(&err);
+    if at_cap && denied { None } else { Some(RgApiError::skipped(err, denied)) }
 }
 
 /// Send `err`, then end the walk unless `err` only skipped a path.

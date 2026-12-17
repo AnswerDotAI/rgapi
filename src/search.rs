@@ -89,7 +89,7 @@ fn search_path_cancelable(
     let mut out = Vec::new();
     let search_matcher = matcher.clone();
     let sink = CollectSink { path: display_path, matcher, lines: &mut out, cancel };
-    let file = std::fs::File::open(path).map_err(|err| RgApiError::unreadable(path, err))?;
+    let file = std::fs::File::open(path).map_err(|err| RgApiError::unreadable(path, &err))?;
     match searcher.search_file(search_matcher, &file, sink) {
         Ok(()) => Ok(out), Err(SearchError::InvalidUtf8) => Ok(Vec::new()), Err(err) => Err(RgApiError::new(err.to_string()))
     }
