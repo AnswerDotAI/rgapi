@@ -16,6 +16,8 @@ pub struct RegexMatcher { regex: Regex, line_oriented: bool, whole_buffer: bool 
 impl RegexMatcher {
     pub(crate) fn path(pattern: &str, smart_case: bool) -> Result<Self, RgApiError> { Self::build(pattern, None, smart_case, false, false) }
 
+    pub fn is_match_str(&self, text: &str) -> Result<bool, RgApiError> { Matcher::is_match(self, text.as_bytes()).map_err(regex_error) }
+
     fn build(pattern: &str, case_sensitive: Option<bool>, smart_case: bool, line_oriented: bool, line_anchors: bool) -> Result<Self, RgApiError> {
         // Parse with the same anchor defaults as the compiled regex. Fancy's resolved
         // tree excludes group names, escape names and comments from smart-case analysis.

@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -100,7 +100,7 @@ pub struct NbCell {
 
 // Deserialize only the fields used for search and display. In particular, skip embedded images and plots.
 #[derive(Deserialize)]
-struct RawNb { #[serde(default)] cells: Vec<RawCell> }
+struct RawNb { #[serde(default)] cells: Vec<RawCell>, #[serde(default)] metadata: Value }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -118,9 +118,9 @@ struct RawCell {
 }
 
 impl RawCell {
-    fn text(&self) -> String {
+    fn text(&self, append_reply: bool) -> String {
         let mut text = self.source.text();
-        if self.metadata.as_ref().is_some_and(|m| m.solveit_ai) {
+        if append_reply {
             let mut rich = self.outputs.iter().filter(|o| matches!(o.output_type.as_str(), "display_data" | "execute_result"));
             if let Some(reply) = rich.find_map(|o| o.data.as_ref()?.markdown.as_ref()) {
                 let reply = reply.text();
@@ -150,35 +150,53 @@ impl Source {
     fn text(&self) -> String { match self { Source::Lines(v) => v.concat(), Source::Text(s) => s.clone(), Source::Empty => String::new() } }
 }
 
-/// The notebook at `path`. A file that can't be read, or parsed as a notebook, gives a skipped error naming `path`.
-fn notebook(path: &Path) -> Result<RawNb, RgApiError> {
-    let bytes = fs::read(path).map_err(|err| RgApiError::unreadable(path, &err))?;
-    serde_json::from_slice(&bytes).map_err(|err| RgApiError::skipped(format!("{}: {err}", path.display()), false))
+pub struct ParsedNb { pub language: Option<String>, pub cells: Vec<ParsedCell> }
+
+pub struct ParsedCell {
+    pub index: usize,
+    /// The cell ID, or its zero-based index as a string when absent.
+    pub id: String, pub cell_type: String, pub source: String, pub nbdev: BTreeMap<String, String>, pub solveit_ai: bool,
 }
 
-fn process_file(disp: String, nb: RawNb, matcher: &RegexMatcher, cell_context: usize, multiline: bool) -> Result<Vec<NbCell>, RgApiError> {
+/// Parse cell sources without appending Solveit replies.
+pub fn parse_notebook(bytes: &[u8]) -> Result<ParsedNb, RgApiError> { parse(bytes, false) }
+
+/// Read cell sources. An unreadable or malformed notebook gives a skipped error naming the path.
+pub fn read_notebook(path: &Path) -> Result<ParsedNb, RgApiError> { notebook(path, false) }
+
+fn parse(bytes: &[u8], replies: bool) -> Result<ParsedNb, RgApiError> {
+    let raw: RawNb = serde_json::from_slice(bytes).map_err(|err| RgApiError::new(err.to_string()))?;
+    let language = raw.metadata["kernelspec"]["language"].as_str().or_else(|| raw.metadata["language_info"]["name"].as_str()).map(str::to_owned);
+    let cells = raw.cells.into_iter().enumerate().map(|(index, cell)| {
+        let solveit_ai = cell.metadata.as_ref().is_some_and(|m| m.solveit_ai);
+        ParsedCell { index, id: cell.id_string(index), source: cell.text(replies && solveit_ai), nbdev: cell.nbdev_meta(), solveit_ai,
+            cell_type: cell.cell_type.unwrap_or_default() }
+    }).collect();
+    Ok(ParsedNb { language, cells })
+}
+
+fn notebook(path: &Path, replies: bool) -> Result<ParsedNb, RgApiError> {
+    let bytes = fs::read(path).map_err(|err| RgApiError::unreadable(path, &err))?;
+    parse(&bytes, replies).map_err(|err| RgApiError::skipped(format!("{}: {err}", path.display()), false))
+}
+
+fn process_file(disp: String, nb: ParsedNb, matcher: &RegexMatcher, cell_context: usize, multiline: bool) -> Result<Vec<NbCell>, RgApiError> {
     let n = nb.cells.len();
-    let mut info = Vec::with_capacity(n);
-    let mut matched: Vec<(usize, Vec<SearchLine>)> = Vec::new();
-    for (i, cell) in nb.cells.iter().enumerate() {
-        let src = cell.text();
-        let hits = search_text(disp.clone(), &src, matcher.clone(), 0, 0, multiline)?;
-        if !hits.is_empty() { matched.push((i, hits)); }
-        info.push((cell.id_string(i), cell.cell_type.clone().unwrap_or_default(), src));
+    let mut matches = BTreeMap::new();
+    for cell in &nb.cells {
+        let hits = search_text(disp.clone(), &cell.source, matcher.clone(), 0, 0, multiline)?;
+        if !hits.is_empty() {
+            let i = cell.index;
+            for j in i.saturating_sub(cell_context)..(i + cell_context + 1).min(n) { matches.entry(j).or_insert_with(Vec::new); }
+            matches.insert(i, hits);
+        }
     }
-    if matched.is_empty() { return Ok(Vec::new()); }
-    let mut emit: BTreeMap<usize, bool> = BTreeMap::new(); // index -> is_match
-    for (i, _) in &matched { emit.insert(*i, true); }
-    if cell_context > 0 {
-        for (i, _) in &matched { for j in i.saturating_sub(cell_context)..(i + cell_context + 1).min(n) { emit.entry(j).or_insert(false); } }
-    }
-    let mut matched: HashMap<usize, Vec<SearchLine>> = matched.into_iter().collect();
-    let mut out = Vec::with_capacity(emit.len());
-    for (i, is_match) in emit {
-        let (cid, ctype, src) = &info[i];
-        let (kind, matches) = if is_match { ("match", matched.remove(&i).unwrap_or_default()) } else { ("context", Vec::new()) };
-        out.push(NbCell { path: disp.clone(), cell_index: i, cell_id: cid.clone(), cell_type: ctype.clone(), kind, source: src.clone(), matches,
-            nbdev: nb.cells[i].nbdev_meta() });
+    let mut out = Vec::with_capacity(matches.len());
+    for (i, hits) in matches {
+        let cell = &nb.cells[i];
+        let kind = if hits.is_empty() { "context" } else { "match" };
+        out.push(NbCell { path: disp.clone(), cell_index: i, cell_id: cell.id.clone(), cell_type: cell.cell_type.clone(), kind, source: cell.source.clone(),
+            matches: hits, nbdev: cell.nbdev.clone() });
     }
     Ok(out)
 }
@@ -187,7 +205,7 @@ pub fn nb_search_file(
     path: &Path, display_path: String, pattern: &str, case_sensitive: Option<bool>, smart_case: bool, cell_context: usize, multiline: bool
 ) -> Result<Vec<NbCell>, RgApiError> {
     let matcher = compile_regex(pattern, case_sensitive, smart_case, multiline)?;
-    process_file(display_path, notebook(path)?, &matcher, cell_context, multiline)
+    process_file(display_path, notebook(path, true)?, &matcher, cell_context, multiline)
 }
 
 fn nb_entry(
@@ -199,7 +217,7 @@ fn nb_entry(
     if !ft.is_file() { return Ok(Vec::new()); }
     let rel = rel_path(base, path);
     if !filters.path_allowed(Path::new(&rel))? { return Ok(Vec::new()); }
-    process_file(rel, notebook(path)?, matcher, cell_context, multiline)
+    process_file(rel, notebook(path, true)?, matcher, cell_context, multiline)
 }
 
 pub type NbIter = StreamIter<NbCell>;

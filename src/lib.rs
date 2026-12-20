@@ -9,9 +9,12 @@ mod walk;
 
 pub use block::{BlockIter, SearchBlock, block_iter};
 pub use matcher::{RegexMatcher, compile_regex};
-pub use nb::{CellRefs, NbCell, NbIter, NbOptions, ancestor_indices, cell_refs, heading_level, nb_iter, nb_search, nb_search_file, section_range};
+pub use nb::{
+    CellRefs, NbCell, NbIter, NbOptions, ParsedCell, ParsedNb, ancestor_indices, cell_refs, heading_level, nb_iter, nb_search, nb_search_file, parse_notebook,
+    read_notebook, section_range,
+};
 pub use search::{MatchSpan, RgIter, RgOptions, SearchError, SearchKind, SearchLine, rg, rg_iter, search_path, search_text, spans_for};
-pub use walk::{FindIter, FindOptions, StreamIter, WalkOptions, find, find_iter, find_iter_with, resolve_roots};
+pub use walk::{FindIter, FindOptions, PathFilters, StreamIter, WalkOptions, find, find_iter, find_iter_with, resolve_roots};
 
 /// An rgapi failure. `is_skipped` marks an error naming one path that a walk couldn't read, such as a directory without read permission, and `is_permission_denied` marks permission-denied failures. The walk sends that error and continues, as ripgrep does. Rust's collecting functions, such as `find`, return the first error of either kind.
 #[derive(Debug, Clone)]

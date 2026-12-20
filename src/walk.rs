@@ -9,7 +9,6 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use grep_matcher::Matcher;
 use ignore::{DirEntry, WalkBuilder, WalkState};
 
 use crate::{RegexMatcher, RgApiError};
@@ -189,7 +188,7 @@ fn dangling_link(err: &ignore::Error) -> Option<&Path> {
 }
 
 fn find_matches(path: &Path, filters: &PathFilters, pattern: Option<&RegexMatcher>) -> Result<bool, RgApiError> {
-    if let Some(pattern) = pattern { if !re_match(pattern, &path.file_name().unwrap_or_default().to_string_lossy())? { return Ok(false); } }
+    if let Some(pattern) = pattern { if !pattern.is_match_str(&path.file_name().unwrap_or_default().to_string_lossy())? { return Ok(false); } }
     filters.path_allowed(path)
 }
 
@@ -276,36 +275,42 @@ fn filter_dirs<T: Send + 'static>(
     });
 }
 
-pub(crate) struct PathFilters {
+pub struct PathFilters {
     includes: Option<GlobSet>, excludes: Option<GlobSet>, exts: Option<GlobSet>, path_re: Option<RegexMatcher>, skip_path_re: Option<RegexMatcher>,
     skip_dirs: Option<GlobSet>, skip_dir_re: Option<RegexMatcher>
 }
 
 impl PathFilters {
-    pub(crate) fn new(walk: &WalkOptions) -> Result<Self, RgApiError> {
+    pub fn new(walk: &WalkOptions) -> Result<Self, RgApiError> {
         Ok(Self { includes: build_globs(&walk.includes)?, excludes: build_globs(&walk.excludes)?, exts: build_globs(&walk.exts)?,
             path_re: build_path_re(walk.path_re.as_deref())?, skip_path_re: build_path_re(walk.skip_path_re.as_deref())?,
             skip_dirs: build_globs(&walk.skip_dirs)?, skip_dir_re: build_path_re(walk.skip_dir_re.as_deref())? })
     }
 
-    pub(crate) fn path_allowed(&self, path: &Path) -> Result<bool, RgApiError> {
+    pub fn path_allowed(&self, path: &Path) -> Result<bool, RgApiError> {
         if let Some(excludes) = &self.excludes && excludes.is_match(path) { return Ok(false); }
-        if let Some(skip_path_re) = &self.skip_path_re && re_match(skip_path_re, &path_label(path))? { return Ok(false); }
-        if let Some(path_re) = &self.path_re && !re_match(path_re, &path_label(path))? { return Ok(false); }
+        if let Some(skip_path_re) = &self.skip_path_re && skip_path_re.is_match_str(&path_label(path))? { return Ok(false); }
+        if let Some(path_re) = &self.path_re && !path_re.is_match_str(&path_label(path))? { return Ok(false); }
         if let Some(exts) = &self.exts && !exts.is_match(path) { return Ok(false); }
         if let Some(includes) = &self.includes { return Ok(includes.is_match(path)); }
         Ok(true)
     }
 
+    /// Filter a relative file path without walking the filesystem. Check the directories the walker would have visited.
+    pub fn match_path(&self, rel: &Path) -> Result<bool, RgApiError> {
+        for dir in rel.ancestors().skip(1) { if !dir.as_os_str().is_empty() && !self.dir_allowed(dir)? { return Ok(false); } }
+        self.path_allowed(rel)
+    }
+
     fn entry_allowed(&self, base: &Path, dent: &DirEntry) -> Result<bool, RgApiError> {
-        let path = dent.path();
-        if dent.depth() == 0 { return Ok(true); }
-        let Some(ft) = dent.file_type() else { return Ok(true); };
-        if !ft.is_dir() { return Ok(true); }
-        let rel = relative_path(base, path);
+        if dent.depth() == 0 || !dent.file_type().is_some_and(|ft| ft.is_dir()) { return Ok(true); }
+        self.dir_allowed(relative_path(base, dent.path()))
+    }
+
+    fn dir_allowed(&self, rel: &Path) -> Result<bool, RgApiError> {
         if self.excludes.as_ref().is_some_and(|globs| globs.is_match(rel)) { return Ok(false); }
         if let Some(skip_dirs) = &self.skip_dirs && skip_dirs.is_match(rel) { return Ok(false); }
-        if let Some(skip_dir_re) = &self.skip_dir_re && re_match(skip_dir_re, &path_label(rel))? { return Ok(false); }
+        if let Some(skip_dir_re) = &self.skip_dir_re && skip_dir_re.is_match_str(&path_label(rel))? { return Ok(false); }
         Ok(true)
     }
 }
@@ -324,5 +329,3 @@ fn add_glob(builder: &mut GlobSetBuilder, glob: &str) -> Result<(), RgApiError> 
 }
 
 fn build_path_re(pattern: Option<&str>) -> Result<Option<RegexMatcher>, RgApiError> { pattern.map(|pattern| RegexMatcher::path(pattern, false)).transpose() }
-
-fn re_match(matcher: &RegexMatcher, rel: &str) -> Result<bool, RgApiError> { matcher.is_match(rel.as_bytes()).map_err(|e| RgApiError::new(e.to_string())) }

@@ -54,6 +54,16 @@ fn globs_match_names_or_root_relative_components() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn flat_paths_obey_pruning_even_without_a_walk() {
+    let filters = rgapi::PathFilters::new(&WalkOptions { includes: vec!["*.py".into()], excludes: vec!["vendor".into()], skip_dirs: vec!["src/build".into()],
+        skip_dir_re: Some("^gen$".into()), ..Default::default() }).unwrap();
+    for path in ["pkg/vendor/app.py", "src/build/deep/app.py", "gen/sub/app.py", "src/app.rs"] {
+        assert!(!filters.match_path(path.as_ref()).unwrap(), "{path}");
+    }
+    assert!(filters.match_path("pkg/src/build/app.py".as_ref()).unwrap());
+}
+
 fn iter_of(items: Vec<u32>, delay_ms: u64) -> StreamIter<u32> {
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));

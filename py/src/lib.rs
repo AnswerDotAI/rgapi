@@ -1,4 +1,3 @@
-use grep_matcher::Matcher;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -182,7 +181,7 @@ impl RegexPy {
     #[pyo3(signature = (pattern, case_sensitive=None, smart_case=false))]
     fn new(pattern: String, case_sensitive: Option<bool>, smart_case: bool) -> PyResult<Self> { compile_regex_py(pattern, case_sensitive, smart_case) }
     /// Return `True` if any line in `text` matches this pattern.
-    fn is_match(&self, text: &str) -> PyResult<bool> { self.matcher.is_match(text.as_bytes()).map_err(|e| PyValueError::new_err(e.to_string())) }
+    fn is_match(&self, text: &str) -> PyResult<bool> { self.matcher.is_match_str(text).map_err(|e| PyValueError::new_err(e.to_string())) }
     /// Return UTF-8 byte `(start, end)` match spans across `text`.
     fn finditer(&self, text: &str) -> PyResult<Vec<(usize, usize)>> {
         spans_for(&self.matcher, text.as_bytes()).map(|spans| spans.into_iter().map(|m| (m.start, m.end)).collect())
