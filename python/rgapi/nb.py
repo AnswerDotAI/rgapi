@@ -19,7 +19,7 @@ from fastcore.nbio import dir_tag
 
 from contextlib import aclosing
 
-from . import MAXLEN, _core, _walk, _walk_args, _fs_path, _display_path, _acall, _abatches, _mk_results, _paths_reduce, _preview, _Results
+from . import MAXLEN, _core, _walk, _fs_path, _display_path, _acall, _abatches, _mk_results, _Selection, _preview, _Results
 
 
 __all__ = ["nbrg", "nbrg_iter", "nbrga", "nbrga_iter", "search_nb", "NbCell", "NbResults"]
@@ -30,7 +30,7 @@ Use `nbrg` for an eager `NbResults` list, `nbrg_iter` for lazy iteration, or `nb
 """
 
 
-@delegates(_walk_args, but=["ext"])
+@delegates(_walk, but=["ext"])
 def nbrg(
     pattern:str, # Regex pattern to search for
     root:str|Path|list=".", # Directory or file to search, or a list of them (expands `~`)
@@ -48,15 +48,12 @@ def nbrg(
     """Search `.ipynb` cell sources and prompt replies under `root` in parallel, returning matched cells, paths, or a count.
 
     For each `solveit_ai` cell, `source` includes the prompt's first Markdown reply after a newline. Other outputs and metadata are not searched. Backreferences and lookaround are line-local by default. `multiline=True` allows matching across lines within a cell, never across cells; `^` and `$` still anchor individual lines. Compilation or backtracking-limit failures raise `ValueError`; timeouts cannot interrupt an in-progress regex evaluation. Metadata `nbdev` directives display as a bracket tag after the cell id (e.g. `nb.ipynb:c1[export]:…`). A match preview starts at the first matched line and marks omitted earlier lines as `…[Ln]` (1-based), keeping any leading `#|` directive line as in `#| export…[L4]needle here`."""
-    assert not (count and max_results), "count and max_results are mutually exclusive"
-    assert not (count and timeout_ms is not None), "count and timeout_ms are mutually exclusive"
-    assert not (paths and count), "paths and count are mutually exclusive"
-    w = _walk(root, ext="ipynb", **kwargs)
-    rows, timed_out = _core.nb_search(w, pattern, case_sensitive, smart_case, cell_context, multiline, timeout_ms)
-    return _nb_post(rows, paths, count, max_results, timed_out, maxlen, w)
+    sel = _Selection(_walk(root, ext="ipynb", **kwargs), paths, count, max_results, timeout_ms)
+    rows, timed_out = _core.nb_search(sel.walk, pattern, case_sensitive, smart_case, cell_context, multiline, timeout_ms)
+    return _cell_results(sel, rows, timed_out, maxlen)
 
 
-@delegates(_walk_args, but=["ext"])
+@delegates(_walk, but=["ext"])
 def nbrg_iter(
     pattern:str, # Regex pattern to search for
     root:str|Path|list=".", # Directory or file to search, or a list of them (expands `~`)
@@ -72,7 +69,7 @@ def nbrg_iter(
     return (_row_to_cell(row, maxlen) for row in it)
 
 
-@delegates(_walk_args, but=["ext"])
+@delegates(_walk, but=["ext"])
 async def nbrga(
     pattern:str, # Regex pattern to search for
     root:str|Path|list=".", # Directory or file to search, or a list of them (expands `~`)
@@ -88,15 +85,12 @@ async def nbrga(
     **kwargs
 ):
     "Async `nbrg`: search notebooks on Rust threads without blocking the event loop."
-    assert not (count and max_results), "count and max_results are mutually exclusive"
-    assert not (count and timeout_ms is not None), "count and timeout_ms are mutually exclusive"
-    assert not (paths and count), "paths and count are mutually exclusive"
-    w = _walk(root, ext="ipynb", **kwargs)
-    rows, timed_out = await _acall(_core.nb_search_async, w, pattern, case_sensitive, smart_case, cell_context, multiline, timeout_ms)
-    return _nb_post(rows, paths, count, max_results, timed_out, maxlen, w)
+    sel = _Selection(_walk(root, ext="ipynb", **kwargs), paths, count, max_results, timeout_ms)
+    rows, timed_out = await _acall(_core.nb_search_async, sel.walk, pattern, case_sensitive, smart_case, cell_context, multiline, timeout_ms)
+    return _cell_results(sel, rows, timed_out, maxlen)
 
 
-@delegates(_walk_args, but=["ext"])
+@delegates(_walk, but=["ext"])
 async def nbrga_iter(
     pattern:str, # Regex pattern to search for
     root:str|Path|list=".", # Directory or file to search, or a list of them (expands `~`)
@@ -133,7 +127,7 @@ def search_nb(
     disp = _display_path(path if display_path is None else display_path)
     rows = _core.nb_search_file(pattern, _fs_path(path), disp, case_sensitive=case_sensitive,
         smart_case=smart_case, cell_context=cell_context, multiline=False)
-    res = NbResults(_rows_to_cells(rows, maxlen))
+    res = NbResults(_row_to_cell(row, maxlen) for row in rows)
     res.sort(key=lambda c: c.cell_index)
     return res
 class NbCell:
@@ -185,24 +179,18 @@ class NbCell:
 
 class NbResults(_Results):
     "List of `NbCell` rows with rg-style text display."
-    def __str__(self): return "\n".join(map(str, self))
 
 
-def _row_to_cell(row, maxlen=MAXLEN):
-    p,ci,cid,ct,kind,src,matches,nbdev = row
-    return NbCell(p, ci, cid, ct, kind, src, list(matches), maxlen, nbdev)
-def _rows_to_cells(rows, maxlen=MAXLEN): return [_row_to_cell(row, maxlen) for row in rows]
+def _row_to_cell(row, maxlen):
+    *fields,nbdev = row
+    return NbCell(*fields, maxlen, nbdev)
 
-
-
-
-def _nb_post(rows, paths, count, max_results, timed_out, maxlen, w):
-    "Reduce collected notebook rows to the requested `nbrg`/`nbrga` result form"
-    res = _rows_to_cells(rows, maxlen)
-    res.sort(key=lambda c: (c.path, c.cell_index))
-    if count: return len(res)
-    if paths: return _paths_reduce(res, w, max_results, timed_out)
-    capped = max_results is not None and len(res) > max_results
-    return _mk_results(NbResults, res[:max_results] if capped else res, capped, timed_out)
+def _cell_results(sel, rows, timed_out, maxlen):
+    cells = (_row_to_cell(row, maxlen) for row in rows)
+    if sel.count: return sum(c.kind == "match" for c in cells)
+    res = sorted(cells, key=lambda c: (c.path, c.cell_index))
+    if sel.paths: return sel.matched_paths(res, timed_out)
+    capped = sel.limit is not None and len(res) > sel.limit
+    return _mk_results(NbResults, res[:sel.limit] if capped else res, capped, timed_out)
 
 

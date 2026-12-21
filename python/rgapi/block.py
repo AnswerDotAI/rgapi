@@ -52,12 +52,6 @@ class SearchBlock:
 
 class BlockResults(_Results):
     "List of `SearchBlock` rows with one-line block summary display."
-    def __str__(self): return "\n".join(map(str, self))
-
-
-def _row_to_block(row, maxlen=MAXLEN, display_lnhash=False):
-    path,bi,start,end,start_hash,end_hash,kind,source,matches = row
-    return SearchBlock(path, bi, start, end, start_hash, end_hash, kind, source, list(matches), maxlen, display_lnhash)
 
 def _cap_blocks(blocks, max_results, before_context, after_context):
     if max_results is None: return blocks,False
@@ -70,6 +64,6 @@ def _cap_blocks(blocks, max_results, before_context, after_context):
     return [b for b in blocks if _keep(b)],len(matches)>max_results
 
 def _block_post(rows, max_results, before_context, after_context, timed_out, maxlen, display_lnhash=False):
-    blocks = [_row_to_block(row, maxlen, display_lnhash) for row in rows]
+    blocks = [SearchBlock(*row, maxlen, display_lnhash) for row in rows]
     blocks.sort(key=lambda b: (b.path,b.block_index))
     return _mk_results(BlockResults, *_cap_blocks(blocks, max_results, before_context, after_context), timed_out)

@@ -479,6 +479,7 @@ def test_nbrg_cell_context(tmp_path):
     res = nbrg("target", str(tmp_path), cell_context=1)
     kinds = {c.cell_id: c.kind for c in res}
     assert kinds == dict(c0="context", c1="match", c2="context")
+    assert nbrg('target', tmp_path, cell_context=1, count=True)==1
 
 
 def test_file_as_root_searches_just_that_file(tmp_path):
