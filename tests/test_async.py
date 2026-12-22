@@ -48,6 +48,11 @@ def test_async_dot_root(tmp_path, monkeypatch):
     assert sorted(map(_key, run_sync(nbrga("TODO", ".")))) == sorted(map(_key, nbrg("TODO", ".")))
     async def nb_rows(): return [c async for c in nbrga_iter("TODO", ".")]
     assert sorted(map(_key, run_sync(nb_rows()))) == sorted(map(_key, nbrg("TODO", ".")))
+    async def move_during_search():
+        tasks = asyncio.gather(fda(ext="py"), rga("TODO", paths=True), nbrga("TODO", paths=True))
+        asyncio.get_running_loop().call_soon(monkeypatch.chdir, tmp_path.parent)
+        return await tasks
+    for paths in run_sync(move_during_search()): assert paths and all(p.is_relative_to(tmp_path) for p in paths)
 
 
 def test_rga_iter(tmp_path):
