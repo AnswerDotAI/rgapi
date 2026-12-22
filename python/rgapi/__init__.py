@@ -20,6 +20,7 @@ from stat import S_ISLNK, filemode
 from os import PathLike, fspath
 from pathlib import Path
 from fastcore.basics import listify
+from fastcore.aio import then
 from fastcore.meta import delegates
 
 from . import _core
@@ -84,11 +85,15 @@ def _walk(
         max_filesize=max_filesize, follow_links=follow_links, same_file_system=same_file_system, path_re=path_re, skip_path_re=skip_path_re,
         skip_dirs=listify(skip_dir), skip_dir_re=skip_dir_re)
 
-def _find(root, pattern=None, files=True, dirs=False, timeout_ms=None, show_target=False, root_links=False, **kwargs):
-    "Collected `_core.find` results as `PathResults`. `root_links` walks a root link to a directory, as `ls` does."
+def _find_walk(root, root_links, **kwargs):
     w = _walk(root, **kwargs)
+    return w, _core.walk_base(w, False, root_links)
+
+def _find(root, pattern, files=True, *, dirs, timeout_ms=None, show_target=False, root_links=False, **kwargs):
+    "Collected `_core.find` results as `PathResults`. `root_links` walks a root link to a directory, as `ls` does."
+    w,base = _find_walk(root, root_links, **kwargs)
     paths, timed_out = _core.find(w, pattern, files, dirs, timeout_ms, root_links)
-    return _mk_results(PathResults, paths, False, timed_out, root=_core.walk_base(w, False, root_links), show_target=show_target)
+    return _mk_results(PathResults, paths, False, timed_out, root=base, show_target=show_target)
 
 """## Discovering files
 
@@ -109,7 +114,7 @@ def fd(
     """Find absolute Paths with fd-style filters and gitignore support.
 
     Filename/path regexes support backreferences and lookaround, matching the full name/path. Regex errors raise `ValueError`."""
-    return _find(root, pattern, files, dirs, timeout_ms, show_target, **kwargs)
+    return _find(root, pattern, files, dirs=dirs, timeout_ms=timeout_ms, show_target=show_target, **kwargs)
 @delegates(fd)
 def ls(
     root:str|Path|list=".", # Directory or file to list, or a list of them (expands `~`)
@@ -135,8 +140,7 @@ def fd_iter(
     **kwargs
 ):
     "Walk lazily, yielding absolute Paths; early exit stops the walk."
-    w = _walk(root, **kwargs)
-    base = _core.walk_base(w, False, False)
+    w,base = _find_walk(root, False, **kwargs)
     return (base/p for p in _core.find_iter(w, pattern, files, dirs))
 
 
@@ -192,7 +196,8 @@ class _Selection:
         assert not (count and timeout_ms is not None), "count and timeout_ms are mutually exclusive"
         assert not (summary and count), "summary and count are mutually exclusive"
         assert not (summary and paths), "summary and paths are mutually exclusive"
-        self.walk,self.paths,self.count,self.limit = walk,paths,count,max_results
+        self.walk,self.count,self.limit = walk,count,max_results
+        self.base = _core.walk_base(walk, True, False) if paths else None
 
     def matched_paths(self, rows, timed_out):
         paths,capped = {},False
@@ -202,11 +207,11 @@ class _Selection:
                 capped = True
                 break
             paths[r.path] = None
-        return _mk_results(PathResults, paths, capped, timed_out, root=_core.walk_base(self.walk, True, False))
+        return _mk_results(PathResults, paths, capped, timed_out, root=self.base)
 
     def lines(self, rows, timed_out=False):
         if self.count: return _counted(rows, self.count)
-        if self.paths: return self.matched_paths(rows, timed_out)
+        if self.base: return self.matched_paths(rows, timed_out)
         return _mk_results(SearchResults, *_cap_rows(rows, self.limit), timed_out)
 
 def _counted(rows, count):
@@ -225,9 +230,10 @@ def _counted(rows, count):
 
 
 @delegates(_walk)
-def rg(
+def _rg(
+    async_,
     pattern:str, # Regex pattern to search for
-    root:str|Path|list=".", # Directory or file to search, or a list of them (expands `~`)
+    root:str|Path|list, # Directory or file to search, or a list of them (expands `~`)
     case_sensitive:bool|None=None, # True/False forces case; None allows `smart_case`
     smart_case:bool=False, # Match `rg --smart-case` behavior
     before_context:int=0, # Lines of context before each match, like `rg -B`
@@ -242,19 +248,29 @@ def rg(
     maxlen:int=MAXLEN, # Maximum source characters per displayed block
     **kwargs
 ):
+    sel = _Selection(_walk(root, **kwargs), paths, count, max_results, timeout_ms, summary)
+    before_context, after_context = _context(context, before_context, after_context)
+    args = (sel.walk, pattern, case_sensitive, smart_case, before_context, after_context)
+    if summary:
+        res = _acall(_core.block_search_async, *args, timeout_ms) if async_ else _core.block_search(*args, timeout_ms)
+        return then(res, lambda r: _block_post(*r, max_results, before_context, after_context, maxlen, lnhashs))
+    if not async_ and (count or paths) and timeout_ms is None: return sel.lines(_core.rg_iter(*args, False))
+    res = _acall(_core.rg_async, *args, lnhashs, timeout_ms) if async_ else _core.rg(*args, lnhashs, timeout_ms)
+    return then(res, lambda r: sel.lines(*r))
+
+
+@delegates(_rg)
+def rg(
+    pattern:str, # Regex pattern to search for
+    root:str|Path|list=".", # Directory or file to search, or a list of them (expands `~`)
+    **kwargs
+):
     """Search files and return `SearchResults`, matched paths, or match counts; `lnhashs=True` shows exhash-style addresses.
 
     Patterns support backreferences and lookaround, confined to individual lines. Compilation or backtracking-limit failures raise `ValueError`. Timeouts request cancellation but do not interrupt a regex evaluation already in progress.
 
     `summary=True` returns one `SearchBlock` per block of lines separated by blank or whitespace-only lines, however many matches it holds, and `context` then counts blocks. Summary mode can't combine with `paths` or `count`, and with `lnhashs=True` shows each block's boundary addresses. `^` and `$` anchor each line, and a line ends at LF or CRLF. Patterns containing a newline or carriage return are rejected. Row `path` fields are labels relative to the root, or to the common ancestor of several roots. Each row has `asdict()`. A symlink named as `root` is followed."""
-    sel = _Selection(_walk(root, **kwargs), paths, count, max_results, timeout_ms, summary)
-    before_context, after_context = _context(context, before_context, after_context)
-    args = (sel.walk, pattern, case_sensitive, smart_case, before_context, after_context)
-    if summary:
-        rows,timed_out = _core.block_search(*args, timeout_ms)
-        return _block_post(rows, max_results, before_context, after_context, timed_out, maxlen, lnhashs)
-    if (count or paths) and timeout_ms is None: return sel.lines(_core.rg_iter(*args, False))
-    return sel.lines(*_core.rg(*args, lnhashs, timeout_ms))
+    return _rg(False, pattern, root, **kwargs)
 
 
 @delegates(_walk)
@@ -334,9 +350,9 @@ async def fda(
     **kwargs
 ) -> PathResults:
     "Async `fd`: find paths on Rust threads without blocking the event loop."
-    w = _walk(root, **kwargs)
+    w,base = _find_walk(root, False, **kwargs)
     paths, timed_out = await _acall(_core.find_async, w, pattern, files, dirs, timeout_ms)
-    return _mk_results(PathResults, paths, False, timed_out, root=_core.walk_base(w, False, False), show_target=show_target)
+    return _mk_results(PathResults, paths, False, timed_out, root=base, show_target=show_target)
 
 
 @delegates(_walk)
@@ -349,39 +365,20 @@ async def fda_iter(
     **kwargs
 ):
     "Async `fd_iter`: yield absolute Paths; early exit stops the walk."
-    w = _walk(root, **kwargs)
-    base = _core.walk_base(w, False, False)
+    w,base = _find_walk(root, False, **kwargs)
     async with aclosing(_abatches(_core.find_iter_async, batch_max, w, pattern, files, dirs)) as batches:
         async for paths in batches:
             for p in paths: yield base/p
 
 
-@delegates(_walk)
+@delegates(_rg)
 async def rga(
     pattern:str, # Regex pattern to search for
     root:str|Path|list=".", # Directory or file to search, or a list of them (expands `~`)
-    case_sensitive:bool|None=None, # True/False forces case; None allows `smart_case`
-    smart_case:bool=False, # Match `rg --smart-case` behavior
-    before_context:int=0, # Lines of context before each match, like `rg -B`
-    after_context:int=0, # Lines of context after each match, like `rg -A`
-    context:int=0, # Sets both before and after context, like `rg -C`
-    paths:bool=False, # Return unique matched paths instead of rows
-    count:bool|str=False, # Return the total match span count, or with `"file"` a dict of each file's count, instead of rows
-    max_results:int|None=None, # Stop after this many matching rows; context rows of kept matches are included
-    lnhashs:bool=False, # Show `lineno|hash|` addresses instead of line numbers in row display
-    timeout_ms:int|None=None, # Cancel the search after this long and return partial results
-    summary:bool=False, # Return one pilcrow-joined line per blank-line-delimited block?
-    maxlen:int=MAXLEN, # Maximum source characters per displayed block
     **kwargs
 ):
     "Async `rg`: search on Rust threads without blocking the event loop."
-    sel = _Selection(_walk(root, **kwargs), paths, count, max_results, timeout_ms, summary)
-    before_context, after_context = _context(context, before_context, after_context)
-    args = (sel.walk, pattern, case_sensitive, smart_case, before_context, after_context)
-    if summary:
-        rows,timed_out = await _acall(_core.block_search_async, *args, timeout_ms)
-        return _block_post(rows, max_results, before_context, after_context, timed_out, maxlen, lnhashs)
-    return sel.lines(*await _acall(_core.rg_async, *args, lnhashs, timeout_ms))
+    return await _rg(True, pattern, root, **kwargs)
 
 
 

@@ -189,7 +189,7 @@ def _cell_results(sel, rows, timed_out, maxlen):
     cells = (_row_to_cell(row, maxlen) for row in rows)
     if sel.count: return sum(c.kind == "match" for c in cells)
     res = sorted(cells, key=lambda c: (c.path, c.cell_index))
-    if sel.paths: return sel.matched_paths(res, timed_out)
+    if sel.base: return sel.matched_paths(res, timed_out)
     capped = sel.limit is not None and len(res) > sel.limit
     return _mk_results(NbResults, res[:sel.limit] if capped else res, capped, timed_out)
 

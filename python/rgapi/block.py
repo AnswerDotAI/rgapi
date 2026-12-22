@@ -63,7 +63,7 @@ def _cap_blocks(blocks, max_results, before_context, after_context):
         return any(b.path == m.path and m.block_index-before_context <= b.block_index <= m.block_index+after_context for m in kept)
     return [b for b in blocks if _keep(b)],len(matches)>max_results
 
-def _block_post(rows, max_results, before_context, after_context, timed_out, maxlen, display_lnhash=False):
+def _block_post(rows, timed_out, max_results, before_context, after_context, maxlen, display_lnhash=False):
     blocks = [SearchBlock(*row, maxlen, display_lnhash) for row in rows]
     blocks.sort(key=lambda b: (b.path,b.block_index))
     return _mk_results(BlockResults, *_cap_blocks(blocks, max_results, before_context, after_context), timed_out)
