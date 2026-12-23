@@ -34,13 +34,11 @@ impl Default for WalkOptions {
 pub struct FindOptions {
     pub walk: WalkOptions, pub pattern: Option<String>, pub files: bool, pub dirs: bool,
     /// Return special entries (FIFOs, sockets, devices) so callers can handle or reject them.
-    pub special_files: bool, pub panic_probe: bool,
+    pub special_files: bool,
 }
 
 impl Default for FindOptions {
-    fn default() -> Self {
-        Self { walk: WalkOptions::default(), pattern: None, files: true, dirs: false, special_files: false, panic_probe: false }
-    }
+    fn default() -> Self { Self { walk: WalkOptions::default(), pattern: None, files: true, dirs: false, special_files: false } }
 }
 
 pub fn find(opts: &FindOptions) -> Result<Vec<PathBuf>, RgApiError> { find_iter(opts)?.collect() }
@@ -64,13 +62,9 @@ pub fn find_iter_with(opts: &FindOptions, walk_root_links: bool) -> Result<FindI
             if find_matches(rel, &filters, pattern.as_ref())? { ready.push(rel.to_path_buf()); }
         }
     }
-    let (files, dirs, special_files, panic_probe, max_depth) = (opts.files, opts.dirs, opts.special_files, opts.panic_probe, walk.max_depth);
-    Ok(spawn_walk(roots, base, walk, filters, ready, move |dent, base, filters, tx, cancel| {
-        if panic_probe { panic!("rgapi: deliberate panic for tests (panic_probe)"); }
-        match find_entry(dent, base, filters, pattern.as_ref(), files, dirs, special_files, max_depth) {
-            Ok(Some(path)) => { if cancel.load(Ordering::Relaxed) || tx.send(Ok(path)).is_err() { return WalkState::Quit; } WalkState::Continue }
-            Ok(None) => WalkState::Continue, Err(err) => send_error(tx, err)
-        }
+    let (files, dirs, special_files, max_depth) = (opts.files, opts.dirs, opts.special_files, walk.max_depth);
+    Ok(spawn_walk(roots, base, walk, filters, ready, move |dent, base, filters, _| {
+        find_entry(dent, base, filters, pattern.as_ref(), files, dirs, special_files, max_depth)
     }))
 }
 
@@ -125,9 +119,25 @@ impl<T> Iterator for StreamIter<T> {
 
 impl<T> Drop for StreamIter<T> { fn drop(&mut self) { self.cancel(); } }
 
-pub(crate) fn spawn_walk<T, F>(roots: Vec<PathBuf>, base: PathBuf, walk: &WalkOptions, filters: Arc<PathFilters>, ready: Vec<T>, entry: F) -> StreamIter<T>
-where T: Send + 'static, F: Fn(Result<DirEntry, ignore::Error>, &Path, &PathFilters, &SyncSender<Result<T, RgApiError>>, &Arc<AtomicBool>) -> WalkState + Send
-        + Sync + Clone + 'static {
+pub(crate) fn content_iter<T: Send + 'static>(
+    walk: &WalkOptions, scan: impl Fn(&Path, String, &Arc<AtomicBool>) -> Result<Vec<T>, RgApiError> + Send + Sync + Clone + 'static
+) -> Result<StreamIter<T>, RgApiError> {
+    let (roots, base) = resolve_roots(walk, true, false)?;
+    let filters = Arc::new(PathFilters::new(walk)?);
+    let max_depth = walk.max_depth;
+    Ok(spawn_walk(roots, base, walk, filters, Vec::new(), move |entry, base, filters, cancel| {
+        let dent = match entry { Ok(dent) => dent, Err(err) => return entry_err(err, max_depth).map_or(Ok(Vec::new()), Err) };
+        if !dent.file_type().is_some_and(|ft| ft.is_file()) { return Ok(Vec::new()); }
+        let path = dent.path();
+        let rel = rel_path(base, path);
+        if !filters.path_allowed(Path::new(&rel))? { return Ok(Vec::new()); }
+        scan(path, rel, cancel)
+    }))
+}
+
+fn spawn_walk<T, I, F>(roots: Vec<PathBuf>, base: PathBuf, walk: &WalkOptions, filters: Arc<PathFilters>, ready: Vec<T>, entry: F) -> StreamIter<T> where
+    T: Send + 'static, I: IntoIterator<Item = T>,
+    F: Fn(Result<DirEntry, ignore::Error>, &Path, &PathFilters, &Arc<AtomicBool>) -> Result<I, RgApiError> + Send + Sync + Clone + 'static {
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = cancel.clone();
     let (tx, rx) = mpsc::sync_channel(8192);
@@ -145,10 +155,14 @@ where T: Send + 'static, F: Fn(Result<DirEntry, ignore::Error>, &Path, &PathFilt
                 Box::new(move |dent| {
                     if cancel.load(Ordering::Relaxed) { return WalkState::Quit; }
                     if let (Some(seen), Ok(d)) = (&seen, &dent) && !seen.lock().unwrap().insert(d.path().to_path_buf()) { return WalkState::Continue; }
-                    catch_unwind(AssertUnwindSafe(|| entry(dent, &base, &filters, &tx, &cancel))).unwrap_or_else(|_| {
-                        let _ = tx.send(Err(RgApiError::new("internal error during search (this is a bug, please report it)")));
-                        WalkState::Quit
-                    })
+                    match catch_unwind(AssertUnwindSafe(|| entry(dent, &base, &filters, &cancel))) {
+                        Ok(Ok(rows)) => {
+                            for row in rows { if cancel.load(Ordering::Relaxed) || tx.send(Ok(row)).is_err() { return WalkState::Quit; } }
+                            WalkState::Continue
+                        }
+                        Ok(Err(e)) => send_error(&tx, e),
+                        Err(_) => send_error(&tx, RgApiError::new("internal error during search (this is a bug, please report it)")),
+                    }
                 })
             });
         }
@@ -208,14 +222,14 @@ fn is_perm_denied(err: &ignore::Error) -> bool {
 // At the max_depth cap the walker opens directories it will never descend into
 // (readdir precedes the depth check in `ignore`), so permission failures there are
 // harmless: skip them silently (None). Report every other walk error as a skipped path (Some).
-pub(crate) fn entry_err(err: ignore::Error, max_depth: Option<usize>) -> Option<RgApiError> {
+fn entry_err(err: ignore::Error, max_depth: Option<usize>) -> Option<RgApiError> {
     let at_cap = max_depth.is_some_and(|m| err.depth().is_some_and(|d| d >= m));
     let denied = is_perm_denied(&err);
     if at_cap && denied { None } else { Some(RgApiError::skipped(err, denied)) }
 }
 
 /// Send `err`, then end the walk unless `err` only skipped a path.
-pub(crate) fn send_error<T>(tx: &SyncSender<Result<T, RgApiError>>, err: RgApiError) -> WalkState {
+fn send_error<T>(tx: &SyncSender<Result<T, RgApiError>>, err: RgApiError) -> WalkState {
     let skipped = err.is_skipped();
     if tx.send(Err(err)).is_ok() && skipped { WalkState::Continue } else { WalkState::Quit }
 }
@@ -250,7 +264,7 @@ fn relative_path<'a>(base: &Path, path: &'a Path) -> &'a Path {
 
 fn path_label(path: &Path) -> String { path.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/") }
 
-pub(crate) fn rel_path(base: &Path, path: &Path) -> String { path_label(relative_path(base, path)) }
+fn rel_path(base: &Path, path: &Path) -> String { path_label(relative_path(base, path)) }
 
 fn configure_walker(walker: &mut WalkBuilder, root: &Path, walk: &WalkOptions) {
     let (ignore, hidden) = file_root_flags(root, walk.ignore, walk.hidden);

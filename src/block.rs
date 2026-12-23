@@ -1,15 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
-use std::path::Path;
-use std::str;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::{fs, str};
 
 use crate::RegexMatcher;
-use ignore::{DirEntry, WalkState};
 
 use crate::search::{RgOptions, SearchLine, format_lnhash, search_text};
-use crate::walk::{PathFilters, StreamIter, entry_err, rel_path, resolve_roots, send_error, spawn_walk};
+use crate::walk::{StreamIter, content_iter};
 use crate::{RgApiError, compile_regex};
 
 /// One blank-line-delimited block containing a match, or context for one.
@@ -69,33 +64,13 @@ fn process_file(disp: String, bytes: &[u8], matcher: &RegexMatcher, before_conte
     }).collect())
 }
 
-fn block_entry(
-    entry: Result<DirEntry, ignore::Error>, base: &Path, filters: &PathFilters, matcher: &RegexMatcher, before_context: usize, after_context: usize,
-    max_depth: Option<usize>) -> Result<Vec<SearchBlock>, RgApiError> {
-    let dent = match entry { Ok(dent) => dent, Err(err) => return entry_err(err, max_depth).map_or(Ok(Vec::new()), Err) };
-    let path = dent.path();
-    let Some(ft) = dent.file_type() else { return Ok(Vec::new()); };
-    if !ft.is_file() { return Ok(Vec::new()); }
-    let rel = rel_path(base, path);
-    if !filters.path_allowed(Path::new(&rel))? { return Ok(Vec::new()); }
-    let bytes = fs::read(path).map_err(|err| RgApiError::unreadable(path, &err))?;
-    process_file(rel, &bytes, matcher, before_context, after_context)
-}
-
 pub type BlockIter = StreamIter<SearchBlock>;
 
 pub fn block_iter(opts: &RgOptions) -> Result<BlockIter, RgApiError> {
-    let (roots, base) = resolve_roots(&opts.walk, true, false)?;
-    let filters = Arc::new(PathFilters::new(&opts.walk)?);
     let matcher = compile_regex(&opts.pattern, opts.case_sensitive, opts.smart_case, false)?;
-    let (before_context, after_context, max_depth) = (opts.before_context, opts.after_context, opts.walk.max_depth);
-    Ok(spawn_walk(roots, base, &opts.walk, filters, Vec::new(), move |dent, base, filters, tx, cancel| {
-        match block_entry(dent, base, filters, &matcher, before_context, after_context, max_depth) {
-            Ok(blocks) => {
-                for block in blocks { if cancel.load(Ordering::Relaxed) || tx.send(Ok(block)).is_err() { return WalkState::Quit; } }
-                WalkState::Continue
-            }
-            Err(err) => send_error(tx, err),
-        }
-    }))
+    let (before, after) = (opts.before_context, opts.after_context);
+    content_iter(&opts.walk, move |path, rel, _| {
+        let bytes = fs::read(path).map_err(|err| RgApiError::unreadable(path, &err))?;
+        process_file(rel, &bytes, &matcher, before, after)
+    })
 }

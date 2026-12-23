@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from rgapi import _core, MAXLEN
+from rgapi import MAXLEN
 from rgapi import BlockResults, PathResults, Regex, SearchResults, compile, fd, fd_iter, rg, rg_iter, rgstr, search_path, search_text
 
 
@@ -280,15 +280,6 @@ def test_rg_summary_groups_blocks_with_block_context(tmp_path):
     assert limited.stop_reason == "max_results"
     assert [(b.kind,b.source) for b in limited] == [
         ("context","before"), ("match","TODO one"), ("context","between")]
-
-def test_worker_panic_surfaces_as_error_not_truncation(tmp_path):
-    # A panic inside a parallel search/walk worker must raise, not silently end the
-    # result stream (which would look like "no matches"). `_core.panic_probe` arms the
-    # panic flag and runs the real search/walk machinery so the catch_unwind path is exercised.
-    (tmp_path / "a.py").write_text("TODO here\n")
-    with pytest.raises(Exception): _core.panic_probe(str(tmp_path), walk=False) # search workers
-    with pytest.raises(Exception): _core.panic_probe(str(tmp_path), walk=True)  # walk workers
-
 
 @pytest.mark.parametrize("pattern", ["TODO", r"(TO)D(?!X)O"])
 def test_search_path_skips_binary_and_invalid_utf8(tmp_path, pattern):

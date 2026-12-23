@@ -12,7 +12,7 @@ use pyo3::types::{PyAny, PyDict};
 
 use rgapi::{
     FindIter, FindOptions, NbCell, NbIter, NbOptions, RgApiError, RgIter, RgOptions, SearchBlock, SearchLine, StreamIter, WalkOptions as WalkOptionsCore,
-    block_iter as block_iter_core, compile_regex, find, find_iter as find_iter_core, find_iter_with, nb_iter as nb_iter_core, nb_search_file, resolve_roots,
+    block_iter as block_iter_core, compile_regex, find_iter as find_iter_core, find_iter_with, nb_iter as nb_iter_core, nb_search_file, resolve_roots,
     rg_iter as rg_iter_core, search_path as search_path_core, search_text as search_text_core, spans_for,
 };
 use std::path::Path;
@@ -240,7 +240,7 @@ fn search_path_py(
 fn rg_py(
     py: Python<'_>, walk: WalkOptions, pattern: String, case_sensitive: Option<bool>, smart_case: bool, before_context: usize, after_context: usize,
     lnhash: bool, timeout_ms: Option<u64>) -> PyResult<(Vec<SearchLinePy>, bool)> {
-    let opts = RgOptions { walk: walk.0, pattern, case_sensitive, smart_case, before_context, after_context, ..RgOptions::default() };
+    let opts = RgOptions { walk: walk.0, pattern, case_sensitive, smart_case, before_context, after_context };
     let iter = rg_iter_core(&opts).map_err(|e| PyValueError::new_err(e.to_string()))?;
     collect_stream_py(py, iter, move |l| search_line_py(l, lnhash), timeout_ms)
 }
@@ -249,7 +249,7 @@ fn rg_py(
 fn block_search_py(
     py: Python<'_>, walk: WalkOptions, pattern: String, case_sensitive: Option<bool>, smart_case: bool, before_context: usize, after_context: usize,
     timeout_ms: Option<u64>) -> PyResult<(Vec<BlockRow>, bool)> {
-    let opts = RgOptions { walk: walk.0, pattern, case_sensitive, smart_case, before_context, after_context, ..RgOptions::default() };
+    let opts = RgOptions { walk: walk.0, pattern, case_sensitive, smart_case, before_context, after_context };
     let iter = block_iter_core(&opts).map_err(|e| PyValueError::new_err(e.to_string()))?;
     collect_stream_py(py, iter, block_row, timeout_ms)
 }
@@ -257,7 +257,7 @@ fn block_search_py(
 fn rg_iter_py(
     walk: WalkOptions, pattern: String, case_sensitive: Option<bool>, smart_case: bool, before_context: usize, after_context: usize, lnhash: bool
 ) -> PyResult<RgIterPy> {
-    let opts = RgOptions { walk: walk.0, pattern, case_sensitive, smart_case, before_context, after_context, ..RgOptions::default() };
+    let opts = RgOptions { walk: walk.0, pattern, case_sensitive, smart_case, before_context, after_context };
     rg_iter_core(&opts).map(|inner| RgIterPy { inner, display_lnhash: lnhash }).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
@@ -288,89 +288,58 @@ fn find_async_py(cb: Py<PyAny>, walk: WalkOptions, pattern: Option<String>, file
     let opts = FindOptions { walk: walk.0, pattern, files, dirs, ..FindOptions::default() };
     let iter = find_iter_core(&opts).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
-    Ok(stream_async(cb, iter, deadline, |py, paths, timed_out| Ok((paths, timed_out).into_pyobject(py)?.into_any().unbind())))
+    Ok(stream_async(cb, iter, Delivery::Collect(deadline), |py, paths, timed_out| Ok((paths, timed_out).into_pyobject(py)?.into_any().unbind())))
 }
 
 #[pyfunction(name = "find_iter_async")]
 fn find_iter_async_py(cb: Py<PyAny>, batch_max: usize, walk: WalkOptions, pattern: Option<String>, files: bool, dirs: bool) -> PyResult<AsyncHandlePy> {
     let opts = FindOptions { walk: walk.0, pattern, files, dirs, ..FindOptions::default() };
     let iter = find_iter_core(&opts).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(stream_iter_async(cb, iter, batch_max, |py, paths| Ok(paths.into_pyobject(py)?.into_any().unbind())))
+    Ok(stream_async(cb, iter, Delivery::Batches(batch_max), |py, paths, _| Ok(paths.into_pyobject(py)?.into_any().unbind())))
 }
 
-fn drain_stream<T>(iter: &mut StreamIter<T>, flag: &Arc<AtomicBool>, deadline: Option<Instant>) -> (Vec<T>, bool, Option<String>) {
-    let mut rows = Vec::new();
-    let (mut timed_out, mut err) = (false, None);
-    loop {
-        if flag.load(Ordering::Relaxed) { break; }
-        let mut wait = Duration::from_millis(50);
-        if let Some(d) = deadline {
-            let left = d.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                timed_out = true;
-                iter.cancel();
-                break;
-            }
-            wait = wait.min(left);
-        }
-        match iter.next_timeout(wait) {
-            Ok(Ok(line)) => rows.push(line),
-            Ok(Err(e)) => {
-                if let Some(e) = worker_error(e) {
-                    err = Some(e);
-                    iter.cancel();
-                    break;
-                }
-            }
-            Err(RecvTimeoutError::Disconnected) => break,
-            Err(RecvTimeoutError::Timeout) => {}
-        }
-    }
-    (rows, timed_out, err)
-}
+enum Delivery { Collect(Option<Instant>), Batches(usize) }
 
-fn stream_async<T, C>(cb: Py<PyAny>, mut iter: StreamIter<T>, deadline: Option<Instant>, conv: C) -> AsyncHandlePy where T: Send + 'static,
-    C: Fn(Python<'_>, Vec<T>, bool) -> PyResult<Py<PyAny>> + Send + 'static {
+fn stream_async<T: Send + 'static>(
+    cb: Py<PyAny>, mut iter: StreamIter<T>, delivery: Delivery, convert: impl Fn(Python<'_>, Vec<T>, bool) -> PyResult<Py<PyAny>> + Send + 'static
+) -> AsyncHandlePy {
     let cancel = iter.cancel_flag();
     let flag = cancel.clone();
     thread::spawn(move || {
-        let (rows, timed_out, err) = drain_stream(&mut iter, &flag, deadline);
-        drop(iter);
-        Python::attach(|py| {
-            let _ = match err {
-                Some(e) => cb.call1(py, (py.None(), e)),
-                None => match conv(py, rows, timed_out) {
-                    Ok(res) => cb.call1(py, (res, None::<String>)), Err(_) => cb.call1(py, (py.None(), "internal conversion error".to_string()))
-                },
-            };
-        });
-    });
-    AsyncHandlePy { cancel }
-}
-
-fn stream_iter_async<T, C>(cb: Py<PyAny>, mut iter: StreamIter<T>, batch_max: usize, conv: C) -> AsyncHandlePy where T: Send + 'static,
-    C: Fn(Python<'_>, Vec<T>) -> PyResult<Py<PyAny>> + Send + 'static {
-    let cancel = iter.cancel_flag();
-    let flag = cancel.clone();
-    thread::spawn(move || {
-        let mut err: Option<String> = None;
-        loop {
-            if flag.load(Ordering::Relaxed) { break; }
-            let first = match iter.next_timeout(Duration::from_millis(50)) {
-                Ok(Ok(line)) => line, Ok(Err(e)) => match worker_error(e) { Some(e) => { err = Some(e); break; } None => continue },
-                Err(RecvTimeoutError::Disconnected) => break, Err(RecvTimeoutError::Timeout) => continue
-            };
-            let mut batch = vec![first];
-            while batch.len() < batch_max {
-                match iter.next_timeout(Duration::ZERO) {
-                    Ok(Ok(line)) => batch.push(line), Ok(Err(e)) => { if let Some(e) = worker_error(e) { err = Some(e); break; } } Err(_) => break
+        let send = |rows, timed_out| {
+            Python::attach(|py| {
+                let batch = convert(py, rows, timed_out)?;
+                cb.call1(py, (batch, None::<String>)).map(|_| ())
+            }).map_err(|e| e.to_string())
+        };
+        let mut rows = Vec::new();
+        let mut timed_out = false;
+        let mut err = loop {
+            if flag.load(Ordering::Relaxed) { break None; }
+            let poll = Duration::from_millis(50);
+            let wait = match delivery {
+                Delivery::Collect(Some(deadline)) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() { timed_out = true; break None; }
+                    poll.min(left)
                 }
+                Delivery::Batches(_) if !rows.is_empty() => Duration::ZERO,
+                _ => poll,
+            };
+            match iter.next_timeout(wait) {
+                Ok(Ok(row)) => { rows.push(row); if !matches!(delivery, Delivery::Batches(n) if rows.len() >= n) { continue; } }
+                Ok(Err(e)) => { if let Some(e) = worker_error(e) { break Some(e); } continue; } Err(RecvTimeoutError::Disconnected) => break None,
+                Err(RecvTimeoutError::Timeout) if !wait.is_zero() => continue, Err(RecvTimeoutError::Timeout) => ()
             }
-            let failed = Python::attach(|py| match conv(py, batch) { Ok(res) => cb.call1(py, (res, None::<String>)).is_err(), Err(_) => true });
-            if failed || err.is_some() { break; }
-        }
-        iter.cancel();
+            if let Err(e) = send(std::mem::take(&mut rows), false) { break Some(e); }
+        };
         drop(iter);
+        match delivery {
+            Delivery::Collect(_) if err.is_none() => match send(rows, timed_out) { Ok(()) => return, Err(e) => err = Some(e) },
+            // Deliver rows preceding an error before reporting it.
+            Delivery::Batches(_) if !rows.is_empty() => { if let Err(e) = send(rows, false) { err = Some(e); } }
+            _ => (),
+        }
         Python::attach(|py| { let _ = cb.call1(py, (py.None(), err)); });
     });
     AsyncHandlePy { cancel }
@@ -380,10 +349,10 @@ fn stream_iter_async<T, C>(cb: Py<PyAny>, mut iter: StreamIter<T>, batch_max: us
 fn rg_async_py(
     cb: Py<PyAny>, walk: WalkOptions, pattern: String, case_sensitive: Option<bool>, smart_case: bool, before_context: usize, after_context: usize,
     lnhash: bool, timeout_ms: Option<u64>) -> PyResult<AsyncHandlePy> {
-    let opts = RgOptions { walk: walk.0, pattern, case_sensitive, smart_case, before_context, after_context, ..RgOptions::default() };
+    let opts = RgOptions { walk: walk.0, pattern, case_sensitive, smart_case, before_context, after_context };
     let iter = rg_iter_core(&opts).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
-    Ok(stream_async(cb, iter, deadline, move |py, rows, timed_out| {
+    Ok(stream_async(cb, iter, Delivery::Collect(deadline), move |py, rows, timed_out| {
         let rows: Vec<SearchLinePy> = rows.into_iter().map(|l| search_line_py(l, lnhash)).collect();
         Ok((rows, timed_out).into_pyobject(py)?.into_any().unbind())
     }))
@@ -393,10 +362,10 @@ fn rg_async_py(
 fn block_search_async_py(
     cb: Py<PyAny>, walk: WalkOptions, pattern: String, case_sensitive: Option<bool>, smart_case: bool, before_context: usize, after_context: usize,
     timeout_ms: Option<u64>) -> PyResult<AsyncHandlePy> {
-    let opts = RgOptions { walk: walk.0, pattern, case_sensitive, smart_case, before_context, after_context, ..RgOptions::default() };
+    let opts = RgOptions { walk: walk.0, pattern, case_sensitive, smart_case, before_context, after_context };
     let iter = block_iter_core(&opts).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
-    Ok(stream_async(cb, iter, deadline, |py, rows, timed_out| {
+    Ok(stream_async(cb, iter, Delivery::Collect(deadline), |py, rows, timed_out| {
         let rows: Vec<BlockRow> = rows.into_iter().map(block_row).collect();
         Ok((rows, timed_out).into_pyobject(py)?.into_any().unbind())
     }))
@@ -406,26 +375,12 @@ fn block_search_async_py(
 fn rg_iter_async_py(
     cb: Py<PyAny>, batch_max: usize, walk: WalkOptions, pattern: String, case_sensitive: Option<bool>, smart_case: bool, before_context: usize,
     after_context: usize, lnhash: bool) -> PyResult<AsyncHandlePy> {
-    let opts = RgOptions { walk: walk.0, pattern, case_sensitive, smart_case, before_context, after_context, ..RgOptions::default() };
+    let opts = RgOptions { walk: walk.0, pattern, case_sensitive, smart_case, before_context, after_context };
     let iter = rg_iter_core(&opts).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(stream_iter_async(cb, iter, batch_max, move |py, rows| {
+    Ok(stream_async(cb, iter, Delivery::Batches(batch_max), move |py, rows, _| {
         let rows: Vec<SearchLinePy> = rows.into_iter().map(|l| search_line_py(l, lnhash)).collect();
         Ok(rows.into_pyobject(py)?.into_any().unbind())
     }))
-}
-
-#[pyfunction(name = "panic_probe")]
-fn panic_probe_py(py: Python<'_>, root: PathBuf, walk: bool) -> PyResult<()> {
-    let walk_opts = WalkOptionsCore { roots: vec![root], ..WalkOptionsCore::default() };
-    if walk {
-        let opts = FindOptions { walk: walk_opts, panic_probe: true, ..FindOptions::default() };
-        find(&opts).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    } else {
-        let opts = RgOptions { walk: walk_opts, pattern: "panic_probe".to_string(), panic_probe: true, ..RgOptions::default() };
-        let iter = rg_iter_core(&opts).map_err(|e| PyValueError::new_err(e.to_string()))?;
-        collect_stream_py(py, iter, |l| search_line_py(l, false), None)?;
-    }
-    Ok(())
 }
 
 type BlockRow = (String, usize, u64, u64, String, String, String, String, Vec<SearchLinePy>);
@@ -474,7 +429,7 @@ fn nb_search_async_py(
     let opts = NbOptions { walk: walk.0, pattern, case_sensitive, smart_case, cell_context, multiline };
     let iter = nb_iter_core(&opts).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
-    Ok(stream_async(cb, iter, deadline, |py, rows, timed_out| {
+    Ok(stream_async(cb, iter, Delivery::Collect(deadline), |py, rows, timed_out| {
         let rows: Vec<NbRow> = rows.into_iter().map(nb_row).collect();
         Ok((rows, timed_out).into_pyobject(py)?.into_any().unbind())
     }))
@@ -486,7 +441,7 @@ fn nb_iter_async_py(
 ) -> PyResult<AsyncHandlePy> {
     let opts = NbOptions { walk: walk.0, pattern, case_sensitive, smart_case, cell_context, multiline };
     let iter = nb_iter_core(&opts).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(stream_iter_async(cb, iter, batch_max, |py, rows| {
+    Ok(stream_async(cb, iter, Delivery::Batches(batch_max), |py, rows, _| {
         let rows: Vec<NbRow> = rows.into_iter().map(nb_row).collect();
         Ok(rows.into_pyobject(py)?.into_any().unbind())
     }))
@@ -526,7 +481,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rg_iter_py, m)?)?;
     m.add_function(wrap_pyfunction!(search_text_py, m)?)?;
     m.add_function(wrap_pyfunction!(search_path_py, m)?)?;
-    m.add_function(wrap_pyfunction!(panic_probe_py, m)?)?;
     m.add_function(wrap_pyfunction!(nb_search_py, m)?)?;
     m.add_function(wrap_pyfunction!(nb_search_file_py, m)?)?;
     m.add_class::<NbIterPy>()?;

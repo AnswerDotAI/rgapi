@@ -2,16 +2,14 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
 use crate::RegexMatcher;
 use fancy_regex::Regex;
-use ignore::{DirEntry, WalkState};
 use serde::Deserialize;
 
 use crate::search::{SearchLine, search_text};
-use crate::walk::{PathFilters, StreamIter, WalkOptions, entry_err, rel_path, resolve_roots, send_error, spawn_walk};
+use crate::walk::{StreamIter, WalkOptions, content_iter};
 use crate::{RgApiError, compile_regex};
 
 static HEADING_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^#{1,6} \w").unwrap());
@@ -208,34 +206,12 @@ pub fn nb_search_file(
     process_file(display_path, notebook(path, true)?, &matcher, cell_context, multiline)
 }
 
-fn nb_entry(
-    entry: Result<DirEntry, ignore::Error>, base: &Path, filters: &PathFilters, matcher: &RegexMatcher, cell_context: usize, multiline: bool,
-    max_depth: Option<usize>) -> Result<Vec<NbCell>, RgApiError> {
-    let dent = match entry { Ok(dent) => dent, Err(err) => return entry_err(err, max_depth).map_or(Ok(Vec::new()), Err) };
-    let path = dent.path();
-    let Some(ft) = dent.file_type() else { return Ok(Vec::new()); };
-    if !ft.is_file() { return Ok(Vec::new()); }
-    let rel = rel_path(base, path);
-    if !filters.path_allowed(Path::new(&rel))? { return Ok(Vec::new()); }
-    process_file(rel, notebook(path, true)?, matcher, cell_context, multiline)
-}
-
 pub type NbIter = StreamIter<NbCell>;
 
 pub fn nb_iter(opts: &NbOptions) -> Result<NbIter, RgApiError> {
-    let (roots, base) = resolve_roots(&opts.walk, true, false)?;
-    let filters = Arc::new(PathFilters::new(&opts.walk)?);
     let matcher = compile_regex(&opts.pattern, opts.case_sensitive, opts.smart_case, opts.multiline)?;
-    let (cell_context, multiline, max_depth) = (opts.cell_context, opts.multiline, opts.walk.max_depth);
-    Ok(spawn_walk(roots, base, &opts.walk, filters, Vec::new(), move |dent, base, filters, tx, cancel| {
-        match nb_entry(dent, base, filters, &matcher, cell_context, multiline, max_depth) {
-            Ok(cells) => {
-                for cell in cells { if cancel.load(Ordering::Relaxed) || tx.send(Ok(cell)).is_err() { return WalkState::Quit; } }
-                WalkState::Continue
-            }
-            Err(err) => send_error(tx, err),
-        }
-    }))
+    let (cell_context, multiline) = (opts.cell_context, opts.multiline);
+    content_iter(&opts.walk, move |path, rel, _| process_file(rel, notebook(path, true)?, &matcher, cell_context, multiline))
 }
 
 pub fn nb_search(opts: &NbOptions) -> Result<Vec<NbCell>, RgApiError> { nb_iter(opts)?.collect() }

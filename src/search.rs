@@ -2,14 +2,13 @@ use grep_searcher::Searcher;
 use std::fmt::Display;
 use std::path::Path;
 use std::str;
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::SyncSender};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 use crate::matcher::RegexMatcher;
 use grep_matcher::LineTerminator;
 use grep_searcher::{BinaryDetection, SearcherBuilder, Sink, SinkContext, SinkContextKind, SinkError, SinkMatch};
-use ignore::{DirEntry, WalkState};
 
-use crate::walk::{PathFilters, StreamIter, WalkOptions, entry_err, rel_path, resolve_roots, send_error, spawn_walk};
+use crate::walk::{StreamIter, WalkOptions, content_iter};
 use crate::{RgApiError, compile_regex};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,46 +24,18 @@ pub struct SearchLine { pub kind: SearchKind, pub path: String, pub line_number:
 
 #[derive(Debug, Clone, Default)]
 pub struct RgOptions {
-    pub walk: WalkOptions, pub pattern: String, pub case_sensitive: Option<bool>, pub smart_case: bool, pub before_context: usize, pub after_context: usize,
-    pub panic_probe: bool
+    pub walk: WalkOptions, pub pattern: String, pub case_sensitive: Option<bool>, pub smart_case: bool, pub before_context: usize, pub after_context: usize
 }
 
 pub fn rg(opts: &RgOptions) -> Result<Vec<SearchLine>, RgApiError> { rg_iter(opts)?.collect() }
 
 pub fn rg_iter(opts: &RgOptions) -> Result<RgIter, RgApiError> {
-    let (roots, base) = resolve_roots(&opts.walk, true, false)?;
-    let filters = Arc::new(PathFilters::new(&opts.walk)?);
     let matcher = compile_regex(&opts.pattern, opts.case_sensitive, opts.smart_case, false)?;
-    let (before_context, after_context, panic_probe, max_depth) = (opts.before_context, opts.after_context, opts.panic_probe, opts.walk.max_depth);
-    Ok(spawn_walk(roots, base, &opts.walk, filters, Vec::new(), move |dent, base, filters, tx, cancel| {
-        if panic_probe { panic!("rgapi: deliberate panic for tests (panic_probe)"); }
-        search_entry(dent, base, filters, &matcher, before_context, after_context, max_depth, tx, cancel)
-    }))
+    let (before, after) = (opts.before_context, opts.after_context);
+    content_iter(&opts.walk, move |path, rel, cancel| search_path_cancelable(path, rel, matcher.clone(), before, after, Some(cancel.clone())))
 }
 
 pub type RgIter = StreamIter<SearchLine>;
-
-fn search_entry(
-    entry: Result<DirEntry, ignore::Error>, base: &Path, filters: &PathFilters, matcher: &RegexMatcher, before_context: usize, after_context: usize,
-    max_depth: Option<usize>, tx: &SyncSender<Result<SearchLine, RgApiError>>, cancel: &Arc<AtomicBool>) -> WalkState {
-    if is_cancelled(cancel) { return WalkState::Quit; }
-    let dent = match entry {
-        Ok(dent) => dent, Err(err) => { return match entry_err(err, max_depth) { Some(e) => send_error(tx, e), None => WalkState::Continue }; }
-    };
-    let path = dent.path();
-    let Some(ft) = dent.file_type() else { return WalkState::Continue; };
-    if !ft.is_file() { return WalkState::Continue; }
-    let rel = rel_path(base, path);
-    match filters.path_allowed(Path::new(&rel)) { Ok(true) => {} Ok(false) => return WalkState::Continue, Err(err) => return send_error(tx, err) }
-    match search_path_cancelable(path, rel, matcher.clone(), before_context, after_context, Some(cancel.clone())) {
-        Ok(lines) => {
-            if is_cancelled(cancel) { return WalkState::Quit; }
-            for line in lines { if is_cancelled(cancel) || tx.send(Ok(line)).is_err() { return WalkState::Quit; } }
-            WalkState::Continue
-        }
-        Err(err) => send_error(tx, err),
-    }
-}
 
 fn is_cancelled(cancel: &Arc<AtomicBool>) -> bool { cancel.load(Ordering::Relaxed) }
 
