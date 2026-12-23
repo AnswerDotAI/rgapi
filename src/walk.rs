@@ -146,20 +146,16 @@ fn spawn_walk<T, I, F>(roots: Vec<PathBuf>, base: PathBuf, walk: &WalkOptions, f
     let worker = thread::spawn(move || {
         for item in ready { if tx.send(Ok(item)).is_err() { return; } }
         for root in &roots {
-            if worker_cancel.load(Ordering::Relaxed) { return; }
             let mut walker = WalkBuilder::new(root);
             configure_walker(&mut walker, root, &walk);
-            filter_dirs(&mut walker, &base, filters.clone(), tx.clone(), worker_cancel.clone());
+            filter_dirs(&mut walker, &base, filters.clone(), tx.clone());
             walker.build_parallel().run(|| {
                 let (tx, base, filters, cancel, entry, seen) = (tx.clone(), base.clone(), filters.clone(), worker_cancel.clone(), entry.clone(), seen.clone());
                 Box::new(move |dent| {
                     if cancel.load(Ordering::Relaxed) { return WalkState::Quit; }
                     if let (Some(seen), Ok(d)) = (&seen, &dent) && !seen.lock().unwrap().insert(d.path().to_path_buf()) { return WalkState::Continue; }
                     match catch_unwind(AssertUnwindSafe(|| entry(dent, &base, &filters, &cancel))) {
-                        Ok(Ok(rows)) => {
-                            for row in rows { if cancel.load(Ordering::Relaxed) || tx.send(Ok(row)).is_err() { return WalkState::Quit; } }
-                            WalkState::Continue
-                        }
+                        Ok(Ok(rows)) => { for row in rows { if tx.send(Ok(row)).is_err() { return WalkState::Quit; } } WalkState::Continue }
                         Ok(Err(e)) => send_error(&tx, e),
                         Err(_) => send_error(&tx, RgApiError::new("internal error during search (this is a bug, please report it)")),
                     }
@@ -279,14 +275,9 @@ fn configure_walker(walker: &mut WalkBuilder, root: &Path, walk: &WalkOptions) {
     walker.same_file_system(walk.same_file_system);
 }
 
-fn filter_dirs<T: Send + 'static>(
-    walker: &mut WalkBuilder, base: &Path, filters: Arc<PathFilters>, tx: SyncSender<Result<T, RgApiError>>, cancel: Arc<AtomicBool>) {
+fn filter_dirs<T: Send + 'static>(walker: &mut WalkBuilder, base: &Path, filters: Arc<PathFilters>, tx: SyncSender<Result<T, RgApiError>>) {
     let base = base.to_path_buf();
-    walker.filter_entry(move |entry| {
-        if cancel.load(Ordering::Relaxed) { false } else {
-            match filters.entry_allowed(&base, entry) { Ok(allowed) => allowed, Err(err) => { let _ = tx.send(Err(err)); false } }
-        }
-    });
+    walker.filter_entry(move |entry| match filters.entry_allowed(&base, entry) { Ok(allowed) => allowed, Err(err) => { let _ = tx.send(Err(err)); false } });
 }
 
 pub struct PathFilters {
