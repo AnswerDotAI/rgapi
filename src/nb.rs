@@ -8,7 +8,7 @@ use crate::RegexMatcher;
 use fancy_regex::Regex;
 use serde::Deserialize;
 
-use crate::search::{SearchLine, search_text};
+use crate::search::{SearchLine, search_text, with_context};
 use crate::walk::{StreamIter, WalkOptions, content_iter};
 use crate::{RgApiError, compile_regex};
 
@@ -151,7 +151,6 @@ impl Source {
 pub struct ParsedNb { pub language: Option<String>, pub cells: Vec<ParsedCell> }
 
 pub struct ParsedCell {
-    pub index: usize,
     /// The cell ID, or its zero-based index as a string when absent.
     pub id: String, pub cell_type: String, pub source: String, pub nbdev: BTreeMap<String, String>, pub solveit_ai: bool,
 }
@@ -167,7 +166,7 @@ fn parse(bytes: &[u8], replies: bool) -> Result<ParsedNb, RgApiError> {
     let language = raw.metadata["kernelspec"]["language"].as_str().or_else(|| raw.metadata["language_info"]["name"].as_str()).map(str::to_owned);
     let cells = raw.cells.into_iter().enumerate().map(|(index, cell)| {
         let solveit_ai = cell.metadata.as_ref().is_some_and(|m| m.solveit_ai);
-        ParsedCell { index, id: cell.id_string(index), source: cell.text(replies && solveit_ai), nbdev: cell.nbdev_meta(), solveit_ai,
+        ParsedCell { id: cell.id_string(index), source: cell.text(replies && solveit_ai), nbdev: cell.nbdev_meta(), solveit_ai,
             cell_type: cell.cell_type.unwrap_or_default() }
     }).collect();
     Ok(ParsedNb { language, cells })
@@ -179,24 +178,9 @@ fn notebook(path: &Path, replies: bool) -> Result<ParsedNb, RgApiError> {
 }
 
 fn process_file(disp: String, nb: ParsedNb, matcher: &RegexMatcher, cell_context: usize, multiline: bool) -> Result<Vec<NbCell>, RgApiError> {
-    let n = nb.cells.len();
-    let mut matches = BTreeMap::new();
-    for cell in &nb.cells {
-        let hits = search_text(disp.clone(), &cell.source, matcher.clone(), 0, 0, multiline)?;
-        if !hits.is_empty() {
-            let i = cell.index;
-            for j in i.saturating_sub(cell_context)..(i + cell_context + 1).min(n) { matches.entry(j).or_insert_with(Vec::new); }
-            matches.insert(i, hits);
-        }
-    }
-    let mut out = Vec::with_capacity(matches.len());
-    for (i, hits) in matches {
-        let cell = &nb.cells[i];
-        let kind = if hits.is_empty() { "context" } else { "match" };
-        out.push(NbCell { path: disp.clone(), cell_index: i, cell_id: cell.id.clone(), cell_type: cell.cell_type.clone(), kind, source: cell.source.clone(),
-            matches: hits, nbdev: cell.nbdev.clone() });
-    }
-    Ok(out)
+    let hits = nb.cells.iter().map(|cell| search_text(disp.clone(), &cell.source, matcher, 0, 0, multiline)).collect::<Result<_, _>>()?;
+    Ok(with_context(nb.cells, hits, cell_context, cell_context).map(|(cell_index, cell, kind, matches)| NbCell { path: disp.clone(), cell_index,
+            cell_id: cell.id, cell_type: cell.cell_type, kind, source: cell.source, matches, nbdev: cell.nbdev }).collect())
 }
 
 pub fn nb_search_file(

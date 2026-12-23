@@ -1,9 +1,8 @@
-use std::collections::{BTreeMap, HashMap};
 use std::{fs, str};
 
 use crate::RegexMatcher;
 
-use crate::search::{RgOptions, SearchLine, format_lnhash, search_text};
+use crate::search::{RgOptions, SearchLine, format_lnhash, search_text, with_context};
 use crate::walk::{StreamIter, content_iter};
 use crate::{RgApiError, compile_regex};
 
@@ -39,29 +38,17 @@ fn split_blocks(text: &str) -> Vec<BlockInfo> {
 fn process_file(disp: String, bytes: &[u8], matcher: &RegexMatcher, before_context: usize, after_context: usize) -> Result<Vec<SearchBlock>, RgApiError> {
     if bytes.contains(&0) { return Ok(Vec::new()); }
     let text = match str::from_utf8(bytes) { Ok(text) => text, Err(_) => return Ok(Vec::new()) };
-    let blocks = split_blocks(text);
-    let hits = search_text(disp.clone(), text, matcher.clone(), 0, 0, false)?;
+    let hits = search_text(disp.clone(), text, matcher, 0, 0, false)?;
     if hits.is_empty() { return Ok(Vec::new()); }
-    let mut matched: HashMap<usize, Vec<SearchLine>> = HashMap::new();
+    let blocks = split_blocks(text);
+    let mut matched = vec![Vec::new(); blocks.len()];
     for hit in hits {
-        if let Some((i, _)) = blocks.iter().enumerate().find(|(_, b)| b.start_line <= hit.line_number && hit.line_number <= b.end_line) {
-            matched.entry(i).or_default().push(hit);
-        }
+        let i = blocks.partition_point(|b| b.end_line < hit.line_number);
+        if blocks.get(i).is_some_and(|b| b.start_line <= hit.line_number) { matched[i].push(hit); }
     }
-    let mut emit: BTreeMap<usize, bool> = BTreeMap::new();
-    for i in matched.keys() {
-        emit.insert(*i, true);
-        let start = i.saturating_sub(before_context);
-        let end = (i + after_context + 1).min(blocks.len());
-        for j in start..end { emit.entry(j).or_insert(false); }
-    }
-    Ok(emit.into_iter().map(|(i, is_match)| {
-        let block = &blocks[i];
-        SearchBlock { path: disp.clone(), block_index: i, start_line: block.start_line, end_line: block.end_line,
-            start_lnhash: format_lnhash(block.start_line, block.source.lines().next().unwrap()),
-            end_lnhash: format_lnhash(block.end_line, block.source.lines().last().unwrap()), kind: if is_match { "match" } else { "context" },
-            source: block.source.clone(), matches: matched.remove(&i).unwrap_or_default() }
-    }).collect())
+    Ok(with_context(blocks, matched, before_context, after_context).map(|(block_index, block, kind, matches)| SearchBlock { path: disp.clone(), block_index,
+            start_line: block.start_line, end_line: block.end_line, start_lnhash: format_lnhash(block.start_line, block.source.lines().next().unwrap()),
+            end_lnhash: format_lnhash(block.end_line, block.source.lines().last().unwrap()), kind, source: block.source, matches }).collect())
 }
 
 pub type BlockIter = StreamIter<SearchBlock>;

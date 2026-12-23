@@ -146,7 +146,7 @@ def fd_iter(
 
 
 async def _acall(fn, *args):
-    "Run a `_core` async op: settle a Future from its callback; cancel the op if abandoned"
+    "Collect the `(rows, timed_out)` of a `_core` async op; cancel the op if abandoned"
     loop = asyncio.get_running_loop()
     fut = loop.create_future()
     def cb(res, err):
@@ -156,7 +156,7 @@ async def _acall(fn, *args):
             else: fut.set_exception(ValueError(err))
         try: loop.call_soon_threadsafe(settle)
         except RuntimeError: pass
-    h = fn(cb, *args)
+    h = fn(cb, None, *args)
     try: return await fut
     finally:
         if not fut.done() or fut.cancelled(): h.cancel()
@@ -366,7 +366,7 @@ async def fda_iter(
 ):
     "Async `fd_iter`: yield absolute Paths; early exit stops the walk."
     w,base = _find_walk(root, False, **kwargs)
-    async with aclosing(_abatches(_core.find_iter_async, batch_max, w, pattern, files, dirs)) as batches:
+    async with aclosing(_abatches(_core.find_async, batch_max, w, pattern, files, dirs)) as batches:
         async for paths in batches:
             for p in paths: yield base/p
 
@@ -382,20 +382,20 @@ async def rga(
 
 
 
-async def _abatches(fn, *args):
-    "Drive a `_core` *_iter_async op, yielding delivered row batches; cancel the op on early exit"
+async def _abatches(fn, batch_max, *args):
+    "Yield batches of at most `batch_max` rows from a `_core` async op; cancel the op on early exit"
     loop = asyncio.get_running_loop()
     q = asyncio.Queue()
-    def cb(rows, err):
-        try: loop.call_soon_threadsafe(q.put_nowait, (rows, err))
+    def cb(res, err):
+        try: loop.call_soon_threadsafe(q.put_nowait, (res, err))
         except RuntimeError: pass
-    h = fn(cb, *args)
+    h = fn(cb, batch_max, *args, None)
     try:
         while True:
-            rows, err = await q.get()
+            res, err = await q.get()
             if err is not None: raise ValueError(err)
-            if rows is None: return
-            yield rows
+            if res is None: return
+            yield res[0]
     finally: h.cancel()
 
 
@@ -414,7 +414,7 @@ async def rga_iter(
 ):
     "Async `rg_iter`: yield `SearchLine` rows as they are found; early exit cancels the search."
     before_context, after_context = _context(context, before_context, after_context)
-    async with aclosing(_abatches(_core.rg_iter_async, batch_max, _walk(root, **kwargs), pattern,
+    async with aclosing(_abatches(_core.rg_async, batch_max, _walk(root, **kwargs), pattern,
         case_sensitive, smart_case, before_context, after_context, lnhashs)) as batches:
         async for rows in batches:
             for row in rows: yield row

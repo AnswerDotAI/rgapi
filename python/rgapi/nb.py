@@ -103,7 +103,7 @@ async def nbrga_iter(
     **kwargs
 ):
     "Async `nbrg_iter`: yield `NbCell` rows as they are found; early exit cancels the search."
-    async with aclosing(_abatches(_core.nb_iter_async, batch_max, _walk(root, ext="ipynb", **kwargs), pattern,
+    async with aclosing(_abatches(_core.nb_search_async, batch_max, _walk(root, ext="ipynb", **kwargs), pattern,
         case_sensitive, smart_case, cell_context, multiline)) as batches:
         async for rows in batches:
             for row in rows: yield _row_to_cell(row, maxlen)

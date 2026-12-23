@@ -1,8 +1,9 @@
 use grep_searcher::Searcher;
+use std::borrow::Borrow;
 use std::fmt::Display;
 use std::path::Path;
 use std::str;
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::matcher::RegexMatcher;
 use grep_matcher::LineTerminator;
@@ -32,12 +33,10 @@ pub fn rg(opts: &RgOptions) -> Result<Vec<SearchLine>, RgApiError> { rg_iter(opt
 pub fn rg_iter(opts: &RgOptions) -> Result<RgIter, RgApiError> {
     let matcher = compile_regex(&opts.pattern, opts.case_sensitive, opts.smart_case, false)?;
     let (before, after) = (opts.before_context, opts.after_context);
-    content_iter(&opts.walk, move |path, rel, cancel| search_path_cancelable(path, rel, matcher.clone(), before, after, Some(cancel.clone())))
+    content_iter(&opts.walk, move |path, rel, cancel| search_path_cancelable(path, rel, &matcher, before, after, Some(cancel)))
 }
 
 pub type RgIter = StreamIter<SearchLine>;
-
-fn is_cancelled(cancel: &Arc<AtomicBool>) -> bool { cancel.load(Ordering::Relaxed) }
 
 pub(crate) fn format_lnhash(lineno: u64, line: &str) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -45,44 +44,51 @@ pub(crate) fn format_lnhash(lineno: u64, line: &str) -> String {
     format!("{}|{}{}|", lineno, ALPHABET[(hash >> 6) & 63] as char, ALPHABET[hash & 63] as char)
 }
 
+fn searcher(before_context: usize, after_context: usize) -> SearcherBuilder {
+    let mut builder = SearcherBuilder::new();
+    builder.line_number(true).line_terminator(LineTerminator::crlf()).before_context(before_context).after_context(after_context);
+    builder
+}
+
 pub fn search_path(
-    path: &Path, display_path: String, matcher: RegexMatcher, before_context: usize, after_context: usize) -> Result<Vec<SearchLine>, RgApiError> {
-    search_path_cancelable(path, display_path, matcher, before_context, after_context, None)
+    path: &Path, display_path: String, matcher: impl Borrow<RegexMatcher>, before_context: usize, after_context: usize) -> Result<Vec<SearchLine>, RgApiError> {
+    search_path_cancelable(path, display_path, matcher.borrow(), before_context, after_context, None)
 }
 
 fn search_path_cancelable(
-    path: &Path, display_path: String, matcher: RegexMatcher, before_context: usize, after_context: usize, cancel: Option<Arc<AtomicBool>>
+    path: &Path, display_path: String, matcher: &RegexMatcher, before_context: usize, after_context: usize, cancel: Option<&AtomicBool>
 ) -> Result<Vec<SearchLine>, RgApiError> {
-    let mut builder = SearcherBuilder::new();
-    builder.line_number(true).line_terminator(LineTerminator::crlf()).before_context(before_context).after_context(after_context)
-        .binary_detection(BinaryDetection::quit(0));
-    let mut searcher = builder.build();
     let mut out = Vec::new();
-    let search_matcher = matcher.clone();
     let sink = CollectSink { path: display_path, matcher, lines: &mut out, cancel };
     let file = std::fs::File::open(path).map_err(|err| RgApiError::unreadable(path, &err))?;
-    match searcher.search_file(search_matcher, &file, sink) {
+    match searcher(before_context, after_context).binary_detection(BinaryDetection::quit(0)).build().search_file(matcher, &file, sink) {
         Ok(()) => Ok(out), Err(SearchError::InvalidUtf8) => Ok(Vec::new()), Err(err) => Err(RgApiError::new(err.to_string()))
     }
 }
+
+/// Search `text`. Pass a borrowed matcher to search many texts, since a clone starts with empty regex caches.
 pub fn search_text(
-    display_path: String, text: &str, matcher: RegexMatcher, before_context: usize, after_context: usize, multiline: bool
-) -> Result<Vec<SearchLine>, RgApiError> { search_bytes(display_path, text.as_bytes(), matcher, before_context, after_context, multiline) }
-fn search_bytes(
-    display_path: String, bytes: &[u8], matcher: RegexMatcher, before_context: usize, after_context: usize, multiline: bool
+    display_path: String, text: &str, matcher: impl Borrow<RegexMatcher>, before_context: usize, after_context: usize, multiline: bool
 ) -> Result<Vec<SearchLine>, RgApiError> {
-    let mut builder = SearcherBuilder::new();
-    builder.line_number(true).line_terminator(LineTerminator::crlf()).before_context(before_context).after_context(after_context).multi_line(multiline);
-    let mut searcher = builder.build();
+    let matcher = matcher.borrow();
     let mut out = Vec::new();
-    let search_matcher = matcher.clone();
     let sink = CollectSink { path: display_path, matcher, lines: &mut out, cancel: None };
-    searcher.search_slice(search_matcher, bytes, sink).map_err(|e| RgApiError::new(e.to_string()))?;
+    let mut searcher = searcher(before_context, after_context).multi_line(multiline).build();
+    searcher.search_slice(matcher, text.as_bytes(), sink).map_err(|e| RgApiError::new(e.to_string()))?;
     Ok(out)
 }
 
-struct CollectSink<'a> { path: String, matcher: RegexMatcher, lines: &'a mut Vec<SearchLine>, cancel: Option<Arc<AtomicBool>> }
-impl CollectSink<'_> { fn cancelled(&self) -> bool { match &self.cancel { Some(cancel) => is_cancelled(cancel), None => false } } }
+/// Pair each item that has hits, or lies within `before` or `after` items of one that does, with its index, kind and hits.
+pub(crate) fn with_context<T>(
+    items: Vec<T>, hits: Vec<Vec<SearchLine>>, before: usize, after: usize) -> impl Iterator<Item = (usize, T, &'static str, Vec<SearchLine>)> {
+    let near = |i: usize| i.saturating_sub(after)..items.len().min(i.saturating_add(before).saturating_add(1));
+    let keep: Vec<_> = (0..items.len()).map(|i| hits[near(i)].iter().any(|h| !h.is_empty())).collect();
+    items.into_iter().zip(hits).enumerate().zip(keep).filter(|(_, keep)| *keep)
+        .map(|((i, (item, hits)), _)| (i, item, if hits.is_empty() { "context" } else { "match" }, hits))
+}
+
+struct CollectSink<'a> { path: String, matcher: &'a RegexMatcher, lines: &'a mut Vec<SearchLine>, cancel: Option<&'a AtomicBool> }
+impl CollectSink<'_> { fn cancelled(&self) -> bool { self.cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) } }
 
 impl Sink for CollectSink<'_> {
     type Error = SearchError;
@@ -91,7 +97,7 @@ impl Sink for CollectSink<'_> {
         if self.cancelled() { return Ok(false); }
         let line = bytes_to_line(mat.bytes())?;
         let line_number = mat.line_number().unwrap_or(0);
-        let spans = spans_for(&self.matcher, mat.bytes())?;
+        let spans = spans_for(self.matcher, mat.bytes())?;
         self.lines.push(SearchLine { kind: SearchKind::Match, path: self.path.clone(), line_number, lnhash: format_lnhash(line_number, &line), line,
             matches: spans });
         Ok(!self.cancelled())
