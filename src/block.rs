@@ -13,42 +13,31 @@ pub struct SearchBlock {
     pub source: String, pub matches: Vec<SearchLine>,
 }
 
-struct BlockInfo { start_line: u64, end_line: u64, source: String }
+/// A run of nonblank lines. Line numbers start at one.
+struct Block<'a> { start: u64, lines: Vec<&'a str> }
+impl Block<'_> { fn end(&self) -> u64 { self.start + self.lines.len() as u64 - 1 } }
 
-fn split_blocks(text: &str) -> Vec<BlockInfo> {
-    let mut blocks = Vec::new();
-    let mut start = None;
-    let mut lines = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        let line_no = i as u64 + 1;
-        if line.trim().is_empty() {
-            if let Some(first) = start.take() {
-                blocks.push(BlockInfo { start_line: first, end_line: line_no - 1, source: lines.join("\n") });
-                lines.clear();
-            }
-        } else {
-            if start.is_none() { start = Some(line_no); }
-            lines.push(line);
-        }
-    }
-    if let Some(first) = start { blocks.push(BlockInfo { start_line: first, end_line: text.lines().count() as u64, source: lines.join("\n") }); }
-    blocks
+fn split_blocks(text: &str) -> Vec<Block<'_>> {
+    let lines: Vec<_> = (1..).zip(text.lines()).collect();
+    let blank = |line: &str| line.trim().is_empty();
+    let runs = lines.chunk_by(|(_, a), (_, b)| blank(a) == blank(b)).filter(|run| !blank(run[0].1));
+    runs.map(|run| Block { start: run[0].0, lines: run.iter().map(|(_, line)| *line).collect() }).collect()
 }
 
-fn process_file(disp: String, bytes: &[u8], matcher: &RegexMatcher, before_context: usize, after_context: usize) -> Result<Vec<SearchBlock>, RgApiError> {
+fn process_file(path: String, bytes: &[u8], matcher: &RegexMatcher, before_context: usize, after_context: usize) -> Result<Vec<SearchBlock>, RgApiError> {
     if bytes.contains(&0) { return Ok(Vec::new()); }
-    let text = match str::from_utf8(bytes) { Ok(text) => text, Err(_) => return Ok(Vec::new()) };
-    let hits = search_text(disp.clone(), text, matcher, 0, 0, false)?;
+    let Ok(text) = str::from_utf8(bytes) else { return Ok(Vec::new()) };
+    let hits = search_text(path.clone(), text, matcher, 0, 0, false)?;
     if hits.is_empty() { return Ok(Vec::new()); }
     let blocks = split_blocks(text);
     let mut matched = vec![Vec::new(); blocks.len()];
     for hit in hits {
-        let i = blocks.partition_point(|b| b.end_line < hit.line_number);
-        if blocks.get(i).is_some_and(|b| b.start_line <= hit.line_number) { matched[i].push(hit); }
+        let i = blocks.partition_point(|b| b.end() < hit.line_number);
+        if blocks.get(i).is_some_and(|b| b.start <= hit.line_number) { matched[i].push(hit); }
     }
-    Ok(with_context(blocks, matched, before_context, after_context).map(|(block_index, block, kind, matches)| SearchBlock { path: disp.clone(), block_index,
-            start_line: block.start_line, end_line: block.end_line, start_lnhash: format_lnhash(block.start_line, block.source.lines().next().unwrap()),
-            end_lnhash: format_lnhash(block.end_line, block.source.lines().last().unwrap()), kind, source: block.source, matches }).collect())
+    Ok(with_context(blocks, matched, before_context, after_context).map(|(block_index, b, kind, matches)| SearchBlock { path: path.clone(), block_index,
+            start_line: b.start, end_line: b.end(), start_lnhash: format_lnhash(b.start, b.lines[0]),
+            end_lnhash: format_lnhash(b.end(), b.lines[b.lines.len() - 1]), kind, source: b.lines.join("\n"), matches }).collect())
 }
 
 pub type BlockIter = StreamIter<SearchBlock>;

@@ -14,12 +14,13 @@ hits = await nbrga(r"test_eq", root="nbs")
 from __future__ import annotations
 
 from pathlib import Path
+from fastcore.basics import store_attr
 from fastcore.meta import delegates
 from fastcore.nbio import dir_tag
 
 from contextlib import aclosing
 
-from . import MAXLEN, _core, _walk, _fs_path, _display_path, _acall, _abatches, _mk_results, _Selection, _preview, _Results
+from . import MAXLEN, _core, _walk, _fs_path, _display_path, _acall, _batches, _mk_results, _Selection, _preview, _Results
 
 
 __all__ = ["nbrg", "nbrg_iter", "nbrga", "nbrga_iter", "search_nb", "NbCell", "NbResults"]
@@ -86,7 +87,7 @@ async def nbrga(
 ):
     "Async `nbrg`: search notebooks on Rust threads without blocking the event loop."
     sel = _Selection(_walk(root, ext="ipynb", **kwargs), paths, count, max_results, timeout_ms)
-    rows, timed_out = await _acall(_core.nb_search_async, sel.walk, pattern, case_sensitive, smart_case, cell_context, multiline, timeout_ms)
+    rows, timed_out = await _acall(_core.nb_search, sel.walk, pattern, case_sensitive, smart_case, cell_context, multiline, timeout_ms)
     return _cell_results(sel, rows, timed_out, maxlen)
 
 
@@ -103,9 +104,9 @@ async def nbrga_iter(
     **kwargs
 ):
     "Async `nbrg_iter`: yield `NbCell` rows as they are found; early exit cancels the search."
-    async with aclosing(_abatches(_core.nb_search_async, batch_max, _walk(root, ext="ipynb", **kwargs), pattern,
+    async with aclosing(_batches(_core.nb_search, batch_max, _walk(root, ext="ipynb", **kwargs), pattern,
         case_sensitive, smart_case, cell_context, multiline)) as batches:
-        async for rows in batches:
+        async for rows,_ in batches:
             for row in rows: yield _row_to_cell(row, maxlen)
 
 """## Single-file search and results
@@ -146,9 +147,8 @@ class NbCell:
         maxlen:int=MAXLEN, # Maximum source characters shown in `str()`
         nbdev:dict=None,   # Optional `metadata.nbdev` directives dict
     ):
-        self.path,self.cell_index,self.cell_id = path,cell_index,cell_id
-        self.cell_type,self.kind,self.source,self.matches,self.maxlen = cell_type,kind,source,matches,maxlen
-        self.nbdev = dict(nbdev) if nbdev else {}
+        nbdev = dict(nbdev or {})
+        store_attr()
 
     def asdict(self) -> dict:
         "Return all cell fields (with `matches` converted via `asdict()`) as a plain `dict`."

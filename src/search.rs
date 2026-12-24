@@ -132,8 +132,7 @@ fn bytes_to_line(bytes: &[u8]) -> Result<String, SearchError> {
 }
 /// Return byte offsets for every match in a line.
 pub fn spans_for(matcher: &RegexMatcher, bytes: &[u8]) -> Result<Vec<MatchSpan>, SearchError> {
-    let mut spans = Vec::new();
     let text = str::from_utf8(bytes).map_err(|_| SearchError::InvalidUtf8)?;
-    matcher.for_each_match(text, |start, end| spans.push(MatchSpan { start, end })).map_err(|e| SearchError::Message(e.to_string()))?;
-    Ok(spans)
+    let found = matcher.find_all(text).map_err(|e| SearchError::Message(e.to_string()))?;
+    Ok(found.into_iter().map(|m| MatchSpan { start: m.start, end: m.end }).collect())
 }

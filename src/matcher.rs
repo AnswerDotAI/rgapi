@@ -1,8 +1,8 @@
 use ast::ClassSetItem;
-use fancy_regex::{Assertion, Expr, Regex, RegexBuilder};
+use fancy_regex::{Assertion::{EndLine, StartLine}, Expr, Regex, RegexBuilder};
 use grep_matcher::{LineTerminator, Match, Matcher, NoCaptures};
-use regex_syntax::{ast::{self, Ast, Visitor}, hir::{Class, Hir, HirKind}};
-use std::fmt::Display;
+use regex_syntax::{ast::{self, Ast, Visitor}, hir::{Class, Hir, HirKind, translate::Translator}};
+use std::{fmt::Display, ops::Range};
 
 use crate::RgApiError;
 
@@ -32,29 +32,19 @@ impl RegexMatcher {
         if line_oriented && analysis.literal_newline {
             return Err(RgApiError::new("a literal newline or carriage return is not allowed in a regex without multiline=True"));
         }
-        let insensitive = case_sensitive.map_or(smart_case && analysis.literal && !analysis.uppercase, |s| !s);
+        let insensitive = case_sensitive.map_or(smart_case && analysis.literals.any && !analysis.literals.uppercase, |s| !s);
         let regex = RegexBuilder::new(pattern).multi_line(line_anchors).crlf(line_anchors).case_insensitive(insensitive).backtrack_limit(BACKTRACK_LIMIT)
             .build().map_err(regex_error)?;
         Ok(Self { regex, line_oriented, whole_buffer: !line_oriented || !analysis.line_local })
     }
 
-    pub(crate) fn for_each_match(&self, text: &str, mut matched: impl FnMut(usize, usize)) -> Result<(), fancy_regex::Error> {
-        let mut scan = |part: &str, offset| {
-            for m in self.regex.find_iter(part) {
-                let m = m?;
-                matched(offset + m.start(), offset + m.end());
-            }
-            Ok(())
-        };
-        if self.whole_buffer { return scan(text, 0); }
-        let mut offset = 0;
-        for line in text.split_inclusive('\n') {
-            let body = line.strip_suffix('\n').unwrap_or(line);
-            scan(body.strip_suffix('\r').unwrap_or(body), offset)?;
-            offset += line.len();
-        }
-        if text.is_empty() { scan(text, 0)?; }
-        Ok(())
+    /// The byte range of every match in `text`, searched line by line unless the pattern allows searching it whole.
+    pub(crate) fn find_all(&self, text: &str) -> Result<Vec<Range<usize>>, fancy_regex::Error> {
+        let parts = if self.whole_buffer || text.is_empty() { vec![text] } else { text.lines().map(|line| line.strip_suffix('\r').unwrap_or(line)).collect() };
+        parts.into_iter().flat_map(|part| {
+            let start = part.as_ptr() as usize - text.as_ptr() as usize;
+            self.regex.find_iter(part).map(move |m| m.map(|m| start + m.start()..start + m.end()))
+        }).collect()
     }
 }
 
@@ -96,36 +86,25 @@ impl Matcher for RegexMatcher {
 }
 
 #[derive(Default)]
-struct Analysis { literal: bool, uppercase: bool, literal_newline: bool, line_local: bool }
+struct Analysis { literals: Literals, literal_newline: bool, line_local: bool }
 
 impl Analysis {
-    fn literal(&mut self, c: char) {
-        self.literal = true;
-        self.uppercase |= c.is_uppercase();
-    }
-
     fn expression(&mut self, expr: &Expr) -> Result<(), RgApiError> {
         match expr {
             Expr::Literal { val, .. } => {
-                for c in val.chars() { self.literal(c); }
+                for c in val.chars() { self.literals.add(c); }
                 self.literal_newline |= val.contains(['\r', '\n']);
             }
             Expr::Delegate { inner, .. } => {
                 let ast = ast::parse::Parser::new().parse(inner).map_err(regex_error)?;
-                let literals = ast::visit(&ast, ClassLiterals::default()).unwrap();
-                self.literal |= literals.literal;
-                self.uppercase |= literals.uppercase;
-                let hir = regex_syntax::Parser::new().parse(inner).map_err(regex_error)?;
-                self.line_local |= contains_newline(&hir);
-                if let HirKind::Literal(lit) = hir.kind() { self.literal_newline |= lit.0.iter().any(|b| matches!(b, b'\r' | b'\n')); }
+                self.literals = ast::visit(&ast, std::mem::take(&mut self.literals)).unwrap();
+                let class = Translator::new().translate(inner, &ast).map_err(regex_error)?;
+                let newline = contains_newline(&class);
+                self.line_local |= newline;
+                self.literal_newline |= newline && matches!(class.kind(), HirKind::Literal(_));
             }
             Expr::Any { newline, crlf } => self.line_local |= *newline || !crlf,
-            Expr::Empty
-            | Expr::Concat(_)
-            | Expr::Alt(_)
-            | Expr::Group(_)
-            | Expr::Repeat { .. }
-            | Expr::Assertion(Assertion::StartLine { .. } | Assertion::EndLine { .. }) => {}
+            Expr::Empty | Expr::Concat(_) | Expr::Alt(_) | Expr::Group(_) | Expr::Repeat { .. } | Expr::Assertion(StartLine { .. } | EndLine { .. }) => {}
             // Text anchors, word boundaries and fancy constructs use line-local input,
             // so captures and assertions cannot inspect neighbouring lines.
             _ => self.line_local = true,
@@ -134,24 +113,24 @@ impl Analysis {
     }
 }
 
-fn contains_newline(hir: &Hir) -> bool {
-    match hir.kind() {
-        HirKind::Literal(lit) => lit.0.iter().any(|b| matches!(b, b'\r' | b'\n')),
-        HirKind::Class(Class::Unicode(c)) => c.ranges().iter().any(|r| ['\r', '\n'].iter().any(|&c| r.start() <= c && c <= r.end())),
-        HirKind::Class(Class::Bytes(c)) => c.ranges().iter().any(|r| [b'\r', b'\n'].iter().any(|&c| r.start() <= c && c <= r.end())),
-        _ => hir.kind().subs().iter().any(contains_newline),
+/// Whether a character class can match a line ending. A class of one character is a literal.
+fn contains_newline(class: &Hir) -> bool {
+    match class.kind() {
+        HirKind::Literal(lit) => matches!(&*lit.0, b"\r" | b"\n"),
+        HirKind::Class(Class::Unicode(c)) => c.ranges().iter().any(|r| ['\r', '\n'].iter().any(|&c| r.start() <= c && c <= r.end())), _ => false
     }
 }
 
+/// What smart case needs to know about a pattern's literal characters.
 #[derive(Default)]
-struct ClassLiterals { literal: bool, uppercase: bool }
-impl ClassLiterals {
+struct Literals { any: bool, uppercase: bool }
+impl Literals {
     fn add(&mut self, c: char) {
-        self.literal = true;
+        self.any = true;
         self.uppercase |= c.is_uppercase();
     }
 }
-impl Visitor for ClassLiterals {
+impl Visitor for Literals {
     type Output = Self;
     type Err = std::convert::Infallible;
     fn finish(self) -> Result<Self, Self::Err> { Ok(self) }

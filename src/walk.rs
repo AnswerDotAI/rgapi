@@ -17,9 +17,11 @@ use crate::{RegexMatcher, RgApiError};
 #[derive(Debug, Clone)]
 pub struct WalkOptions {
     /// Directories or files to walk. Result paths are relative to the base of the roots. Filters match the same relative paths. A directory root is its own base. A file root, or a link root that is not followed, has its parent as its base. Several roots use the common ancestor of their bases. A path under more than one root appears once.
-    pub roots: Vec<PathBuf>, pub includes: Vec<String>, pub excludes: Vec<String>, pub exts: Vec<String>, pub path_re: Option<String>,
-    pub skip_path_re: Option<String>, pub skip_dirs: Vec<String>, pub skip_dir_re: Option<String>, pub hidden: bool, pub ignore: bool,
-    pub max_depth: Option<usize>, pub min_depth: Option<usize>, pub max_filesize: Option<u64>, pub follow_links: bool, pub same_file_system: bool,
+    pub roots: Vec<PathBuf>, pub includes: Vec<String>, pub excludes: Vec<String>,
+    /// Extensions to require, such as `py`. `.py` and `*.py` mean the same.
+    pub exts: Vec<String>, pub path_re: Option<String>, pub skip_path_re: Option<String>, pub skip_dirs: Vec<String>, pub skip_dir_re: Option<String>,
+    pub hidden: bool, pub ignore: bool, pub max_depth: Option<usize>, pub min_depth: Option<usize>, pub max_filesize: Option<u64>, pub follow_links: bool,
+    pub same_file_system: bool,
 }
 
 impl Default for WalkOptions {
@@ -62,10 +64,8 @@ pub fn find_iter_with(opts: &FindOptions, walk_root_links: bool) -> Result<FindI
             if find_matches(rel, &filters, pattern.as_ref())? { ready.push(rel.to_path_buf()); }
         }
     }
-    let (files, dirs, special_files, max_depth) = (opts.files, opts.dirs, opts.special_files, walk.max_depth);
-    Ok(spawn_walk(roots, base, walk, filters, ready, move |dent, base, filters, _| {
-        find_entry(dent, base, filters, pattern.as_ref(), files, dirs, special_files, max_depth)
-    }))
+    let opts = opts.clone();
+    Ok(spawn_walk(roots, base, walk, filters, ready, move |dent, base, filters, _| find_entry(dent, base, filters, pattern.as_ref(), &opts)))
 }
 
 pub struct StreamIter<T> { rx: mpsc::Receiver<Result<T, RgApiError>>, cancel: Arc<AtomicBool>, worker: Option<JoinHandle<()>>, skip_denied: bool }
@@ -90,19 +90,23 @@ impl<T> StreamIter<T> {
         Ok(())
     }
 
-    pub fn next_timeout(&mut self, timeout: Duration) -> Result<Result<T, RgApiError>, RecvTimeoutError> { self.rx.recv_timeout(timeout) }
+    /// Wait up to `wait` for an item, and give `None` if none came. `Timeout` means that `deadline` has passed, and `Disconnected` that the stream has ended.
+    pub fn poll(&mut self, wait: Duration, deadline: Option<Instant>) -> Result<Option<Result<T, RgApiError>>, RecvTimeoutError> {
+        let left = deadline.map_or(Duration::MAX, |d| d.saturating_duration_since(Instant::now()));
+        if left.is_zero() { return Err(RecvTimeoutError::Timeout); }
+        match self.rx.recv_timeout(wait.min(left)) {
+            Ok(Err(err)) if self.skip_denied && err.is_permission_denied() => Ok(None), Ok(item) => Ok(Some(item)), Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(end) => Err(end)
+        }
+    }
 
     /// Collect all items, stopping at `timeout_ms`; the bool is true when the deadline stopped it.
     pub fn collect_timeout(mut self, timeout_ms: Option<u64>) -> Result<(Vec<T>, bool), RgApiError> {
-        let Some(ms) = timeout_ms else { return Ok((self.collect::<Result<Vec<_>, _>>()?, false)); };
-        let deadline = Instant::now() + Duration::from_millis(ms);
-        let mut res = Vec::new();
+        let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+        let mut items = Vec::new();
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() { return Ok((res, true)); }
-            match self.next_timeout(left) {
-                Ok(Ok(item)) => res.push(item), Ok(Err(err)) if self.skip_denied && err.is_permission_denied() => {} Ok(Err(err)) => return Err(err),
-                Err(RecvTimeoutError::Disconnected) => return Ok((res, false)), Err(RecvTimeoutError::Timeout) => return Ok((res, true))
+            match self.poll(Duration::MAX, deadline) {
+                Ok(item) => items.extend(item.transpose()?), Err(end) => return Ok((items, end == RecvTimeoutError::Timeout))
             }
         }
     }
@@ -110,17 +114,13 @@ impl<T> StreamIter<T> {
 
 impl<T> Iterator for StreamIter<T> {
     type Item = Result<T, RgApiError>;
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            match self.rx.recv().ok()? { Err(err) if self.skip_denied && err.is_permission_denied() => continue, item => return Some(item) }
-        }
-    }
+    fn next(&mut self) -> Option<Self::Item> { loop { if let Some(item) = self.poll(Duration::MAX, None).ok()? { return Some(item); } } }
 }
 
 impl<T> Drop for StreamIter<T> { fn drop(&mut self) { self.cancel(); } }
 
 pub(crate) fn content_iter<T: Send + 'static>(
-    walk: &WalkOptions, scan: impl Fn(&Path, String, &Arc<AtomicBool>) -> Result<Vec<T>, RgApiError> + Send + Sync + Clone + 'static
+    walk: &WalkOptions, scan: impl Fn(&Path, String, &AtomicBool) -> Result<Vec<T>, RgApiError> + Send + Sync + Clone + 'static
 ) -> Result<StreamIter<T>, RgApiError> {
     let (roots, base) = resolve_roots(walk, true, false)?;
     let filters = Arc::new(PathFilters::new(walk)?);
@@ -137,38 +137,44 @@ pub(crate) fn content_iter<T: Send + 'static>(
 
 fn spawn_walk<T, I, F>(roots: Vec<PathBuf>, base: PathBuf, walk: &WalkOptions, filters: Arc<PathFilters>, ready: Vec<T>, entry: F) -> StreamIter<T> where
     T: Send + 'static, I: IntoIterator<Item = T>,
-    F: Fn(Result<DirEntry, ignore::Error>, &Path, &PathFilters, &Arc<AtomicBool>) -> Result<I, RgApiError> + Send + Sync + Clone + 'static {
+    F: Fn(Result<DirEntry, ignore::Error>, &Path, &PathFilters, &AtomicBool) -> Result<I, RgApiError> + Send + Sync + Clone + 'static {
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = cancel.clone();
     let (tx, rx) = mpsc::sync_channel(8192);
-    let walk = walk.clone();
-    let seen = roots.iter().any(|a| roots.iter().any(|b| a != b && a.starts_with(b))).then(|| Arc::new(Mutex::new(HashSet::new())));
+    let mut walker = WalkBuilder::from_iter(&roots);
+    walker.standard_filters(walk.ignore).hidden(!walk.hidden).require_git(false).max_depth(walk.max_depth).min_depth(walk.min_depth)
+        .max_filesize(walk.max_filesize).follow_links(walk.follow_links).same_file_system(walk.same_file_system);
+    if walk.ignore { walker.add_custom_ignore_filename(".rgignore"); }
+    let (dir_tx, dir_base, dir_filters) = (tx.clone(), base.clone(), filters.clone());
+    walker.filter_entry(move |entry| {
+        dir_filters.entry_allowed(&dir_base, entry).unwrap_or_else(|err| { let _ = dir_tx.send(Err(err)); false })
+    });
     let worker = thread::spawn(move || {
         for item in ready { if tx.send(Ok(item)).is_err() { return; } }
-        for root in &roots {
-            let mut walker = WalkBuilder::new(root);
-            configure_walker(&mut walker, root, &walk);
-            filter_dirs(&mut walker, &base, filters.clone(), tx.clone());
-            walker.build_parallel().run(|| {
-                let (tx, base, filters, cancel, entry, seen) = (tx.clone(), base.clone(), filters.clone(), worker_cancel.clone(), entry.clone(), seen.clone());
-                Box::new(move |dent| {
-                    if cancel.load(Ordering::Relaxed) { return WalkState::Quit; }
-                    if let (Some(seen), Ok(d)) = (&seen, &dent) && !seen.lock().unwrap().insert(d.path().to_path_buf()) { return WalkState::Continue; }
-                    match catch_unwind(AssertUnwindSafe(|| entry(dent, &base, &filters, &cancel))) {
-                        Ok(Ok(rows)) => { for row in rows { if tx.send(Ok(row)).is_err() { return WalkState::Quit; } } WalkState::Continue }
-                        Ok(Err(e)) => send_error(&tx, e),
-                        Err(_) => send_error(&tx, RgApiError::new("internal error during search (this is a bug, please report it)")),
-                    }
-                })
-            });
-        }
+        // Nested roots reach some paths twice.
+        let seen = roots.iter().any(|a| roots.iter().any(|b| a != b && a.starts_with(b))).then(|| Mutex::new(HashSet::new()));
+        let (tx, base, filters, cancel, seen) = (&tx, &base, &filters, &*worker_cancel, &seen);
+        walker.build_parallel().run(|| {
+            let entry = entry.clone(); // Each clone of a regex has its own caches.
+            Box::new(move |dent| {
+                if cancel.load(Ordering::Relaxed) { return WalkState::Quit; }
+                if let Ok(d) = &dent {
+                    if d.depth() == 0 && d.file_type().is_some_and(|ft| ft.is_dir()) { return WalkState::Continue; }
+                    if let Some(seen) = seen && !seen.lock().unwrap().insert(d.path().to_path_buf()) { return WalkState::Continue; }
+                }
+                match catch_unwind(AssertUnwindSafe(|| entry(dent, base, filters, cancel))) {
+                    Ok(Ok(rows)) => { for row in rows { if tx.send(Ok(row)).is_err() { return WalkState::Quit; } } WalkState::Continue }
+                    Ok(Err(e)) => send_error(tx, e), Err(_) => send_error(tx, RgApiError::new("internal error during search (this is a bug, please report it)"))
+                }
+            })
+        });
     });
-    StreamIter { rx, cancel, worker: Some(worker), skip_denied: false }
+    StreamIter::new(rx, cancel, Some(worker))
 }
 
 fn find_entry(
-    entry: Result<DirEntry, ignore::Error>, base: &Path, filters: &PathFilters, pattern: Option<&RegexMatcher>, files: bool, dirs: bool, special_files: bool,
-    max_depth: Option<usize>) -> Result<Option<PathBuf>, RgApiError> {
+    entry: Result<DirEntry, ignore::Error>, base: &Path, filters: &PathFilters, pattern: Option<&RegexMatcher>, opts: &FindOptions
+) -> Result<Option<PathBuf>, RgApiError> {
     let dent = match entry {
         Ok(dent) => dent,
         Err(err) => {
@@ -176,15 +182,13 @@ fn find_entry(
                 let rel = relative_path(base, path);
                 return Ok(find_matches(rel, filters, pattern)?.then(|| rel.to_path_buf()));
             }
-            return entry_err(err, max_depth).map_or(Ok(None), Err);
+            return entry_err(err, opts.walk.max_depth).map_or(Ok(None), Err);
         }
     };
     let path = dent.path();
     let Some(ft) = dent.file_type() else { return Ok(None); };
-    if dent.depth() == 0 && ft.is_dir() { return Ok(None); }
-    if ft.is_file() && !files { return Ok(None); }
-    if ft.is_dir() && !dirs { return Ok(None); }
-    if !ft.is_file() && !ft.is_dir() && !ft.is_symlink() && !special_files { return Ok(None); }
+    let wanted = if ft.is_file() { opts.files } else if ft.is_dir() { opts.dirs } else { ft.is_symlink() || opts.special_files };
+    if !wanted { return Ok(None); }
     let rel = relative_path(base, path);
     Ok(find_matches(rel, filters, pattern)?.then(|| rel.to_path_buf()))
 }
@@ -201,11 +205,6 @@ fn find_matches(path: &Path, filters: &PathFilters, pattern: Option<&RegexMatche
     if let Some(pattern) = pattern { if !pattern.is_match_str(&path.file_name().unwrap_or_default().to_string_lossy())? { return Ok(false); } }
     filters.path_allowed(path)
 }
-
-// An explicitly named file is always searched, like `rg FILE`: for a file root,
-// disable ignore rules and include hidden. Nothing is traversed below a file, so
-// the flags affect only the root itself.
-fn file_root_flags(root: &Path, ignore: bool, hidden: bool) -> (bool, bool) { if root.is_file() { (false, true) } else { (ignore, hidden) } }
 
 fn is_perm_denied(err: &ignore::Error) -> bool {
     match err {
@@ -262,24 +261,6 @@ fn path_label(path: &Path) -> String { path.to_string_lossy().replace(std::path:
 
 fn rel_path(base: &Path, path: &Path) -> String { path_label(relative_path(base, path)) }
 
-fn configure_walker(walker: &mut WalkBuilder, root: &Path, walk: &WalkOptions) {
-    let (ignore, hidden) = file_root_flags(root, walk.ignore, walk.hidden);
-    walker.standard_filters(ignore);
-    if ignore { walker.add_custom_ignore_filename(".rgignore"); }
-    walker.hidden(!hidden);
-    walker.require_git(false);
-    walker.max_depth(walk.max_depth);
-    walker.min_depth(walk.min_depth);
-    walker.max_filesize(walk.max_filesize);
-    walker.follow_links(walk.follow_links);
-    walker.same_file_system(walk.same_file_system);
-}
-
-fn filter_dirs<T: Send + 'static>(walker: &mut WalkBuilder, base: &Path, filters: Arc<PathFilters>, tx: SyncSender<Result<T, RgApiError>>) {
-    let base = base.to_path_buf();
-    walker.filter_entry(move |entry| match filters.entry_allowed(&base, entry) { Ok(allowed) => allowed, Err(err) => { let _ = tx.send(Err(err)); false } });
-}
-
 pub struct PathFilters {
     includes: Option<GlobSet>, excludes: Option<GlobSet>, exts: Option<GlobSet>, path_re: Option<RegexMatcher>, skip_path_re: Option<RegexMatcher>,
     skip_dirs: Option<GlobSet>, skip_dir_re: Option<RegexMatcher>
@@ -287,7 +268,8 @@ pub struct PathFilters {
 
 impl PathFilters {
     pub fn new(walk: &WalkOptions) -> Result<Self, RgApiError> {
-        Ok(Self { includes: build_globs(&walk.includes)?, excludes: build_globs(&walk.excludes)?, exts: build_globs(&walk.exts)?,
+        let exts: Vec<_> = walk.exts.iter().map(|ext| format!("*.{}", ext.trim_start_matches("*.").trim_start_matches('.'))).collect();
+        Ok(Self { includes: build_globs(&walk.includes)?, excludes: build_globs(&walk.excludes)?, exts: build_globs(&exts)?,
             path_re: build_path_re(walk.path_re.as_deref())?, skip_path_re: build_path_re(walk.skip_path_re.as_deref())?,
             skip_dirs: build_globs(&walk.skip_dirs)?, skip_dir_re: build_path_re(walk.skip_dir_re.as_deref())? })
     }
