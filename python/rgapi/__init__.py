@@ -79,9 +79,8 @@ def _walk(
     skip_dir_re:str|None=None, # Directory regex used to prune traversal
 ):
     roots = [root] if isinstance(root, (str, PathLike)) else root
-    exts = [f"*.{str(s).lstrip('.')}" for s in listify(ext)]
     return dict(roots=[Path(r).expanduser() for r in roots], includes=listify(include)+listify(glob), excludes=listify(exclude),
-        exts=exts, hidden=hidden, ignore=ignore, max_depth=max_depth, min_depth=min_depth,
+        exts=listify(ext), hidden=hidden, ignore=ignore, max_depth=max_depth, min_depth=min_depth,
         max_filesize=max_filesize, follow_links=follow_links, same_file_system=same_file_system, path_re=path_re, skip_path_re=skip_path_re,
         skip_dirs=listify(skip_dir), skip_dir_re=skip_dir_re)
 
@@ -145,24 +144,26 @@ def fd_iter(
 
 
 
-async def _acall(fn, *args):
-    "Collect the `(rows, timed_out)` of a `_core` async op; cancel the op if abandoned"
-    loop = asyncio.get_running_loop()
-    fut = loop.create_future()
-    def cb(res, err):
-        def settle():
-            if fut.done(): return
-            if err is None: fut.set_result(res)
-            else: fut.set_exception(ValueError(err))
-        try: loop.call_soon_threadsafe(settle)
+async def _batches(fn, batch_max, *args):
+    "Yield `(rows, timed_out)` for each batch from a `_core` search, with `timed_out` None until the last. Leaving early cancels the search."
+    loop,q = asyncio.get_running_loop(),asyncio.Queue()
+    def cb(*res):
+        try: loop.call_soon_threadsafe(q.put_nowait, res)
         except RuntimeError: pass
-    h = fn(cb, None, *args)
-    try: return await fut
-    finally:
-        if not fut.done() or fut.cancelled(): h.cancel()
+    h = fn(*args, callback=(cb,batch_max))
+    try:
+        while True:
+            rows,timed_out,err = await q.get()
+            yield rows,timed_out
+            if err is not None: raise ValueError(err)
+            if timed_out is not None: return
+    finally: h.cancel()
 
-
-
+async def _acall(fn, *args):
+    "The `(rows, timed_out)` of a `_core` search, run without blocking the event loop"
+    async with aclosing(_batches(fn, None, *args)) as batches:
+        async for res in batches: pass
+    return res
 
 
 def _cap_rows(rows, n):
@@ -252,10 +253,10 @@ def _rg(
     before_context, after_context = _context(context, before_context, after_context)
     args = (sel.walk, pattern, case_sensitive, smart_case, before_context, after_context)
     if summary:
-        res = _acall(_core.block_search_async, *args, timeout_ms) if async_ else _core.block_search(*args, timeout_ms)
+        res = _acall(_core.block_search, *args, timeout_ms) if async_ else _core.block_search(*args, timeout_ms)
         return then(res, lambda r: _block_post(*r, max_results, before_context, after_context, maxlen, lnhashs))
     if not async_ and (count or paths) and timeout_ms is None: return sel.lines(_core.rg_iter(*args, False))
-    res = _acall(_core.rg_async, *args, lnhashs, timeout_ms) if async_ else _core.rg(*args, lnhashs, timeout_ms)
+    res = _acall(_core.rg, *args, lnhashs, timeout_ms) if async_ else _core.rg(*args, lnhashs, timeout_ms)
     return then(res, lambda r: sel.lines(*r))
 
 
@@ -351,7 +352,7 @@ async def fda(
 ) -> PathResults:
     "Async `fd`: find paths on Rust threads without blocking the event loop."
     w,base = _find_walk(root, False, **kwargs)
-    paths, timed_out = await _acall(_core.find_async, w, pattern, files, dirs, timeout_ms)
+    paths, timed_out = await _acall(_core.find, w, pattern, files, dirs, timeout_ms)
     return _mk_results(PathResults, paths, False, timed_out, root=base, show_target=show_target)
 
 
@@ -366,8 +367,8 @@ async def fda_iter(
 ):
     "Async `fd_iter`: yield absolute Paths; early exit stops the walk."
     w,base = _find_walk(root, False, **kwargs)
-    async with aclosing(_abatches(_core.find_async, batch_max, w, pattern, files, dirs)) as batches:
-        async for paths in batches:
+    async with aclosing(_batches(_core.find, batch_max, w, pattern, files, dirs)) as batches:
+        async for paths,_ in batches:
             for p in paths: yield base/p
 
 
@@ -379,24 +380,6 @@ async def rga(
 ):
     "Async `rg`: search on Rust threads without blocking the event loop."
     return await _rg(True, pattern, root, **kwargs)
-
-
-
-async def _abatches(fn, batch_max, *args):
-    "Yield batches of at most `batch_max` rows from a `_core` async op; cancel the op on early exit"
-    loop = asyncio.get_running_loop()
-    q = asyncio.Queue()
-    def cb(res, err):
-        try: loop.call_soon_threadsafe(q.put_nowait, (res, err))
-        except RuntimeError: pass
-    h = fn(cb, batch_max, *args, None)
-    try:
-        while True:
-            res, err = await q.get()
-            if err is not None: raise ValueError(err)
-            if res is None: return
-            yield res[0]
-    finally: h.cancel()
 
 
 @delegates(_walk)
@@ -414,9 +397,9 @@ async def rga_iter(
 ):
     "Async `rg_iter`: yield `SearchLine` rows as they are found; early exit cancels the search."
     before_context, after_context = _context(context, before_context, after_context)
-    async with aclosing(_abatches(_core.rg_async, batch_max, _walk(root, **kwargs), pattern,
+    async with aclosing(_batches(_core.rg, batch_max, _walk(root, **kwargs), pattern,
         case_sensitive, smart_case, before_context, after_context, lnhashs)) as batches:
-        async for rows in batches:
+        async for rows,_ in batches:
             for row in rows: yield row
 
 """## Result types and iterators"""

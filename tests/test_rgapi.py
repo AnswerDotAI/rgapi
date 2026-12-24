@@ -77,7 +77,7 @@ def test_ext_composes_as_and_with_include(tmp_path):
     write_nb(tmp_path / "two.ipynb", [_cell("code", ["foo = 2\n"], cid="c2")])
     assert set(fd(root=tmp_path, ext="py", include="src/*")) == {tmp_path/"src/app.py"}
     assert fd(root=tmp_path, ext="py", include="*.rs") == []
-    assert set(fd(root=tmp_path, ext=["py", "rs"], include="app*")) == {tmp_path/"src/app.py", tmp_path/"src/app.rs"}
+    assert set(fd(root=tmp_path, ext=[".py", "*.rs"], include="app*")) == {tmp_path/"src/app.py", tmp_path/"src/app.rs"}
     assert [r.path for r in rg("TODO", tmp_path, ext="rs", include="app*")] == ["src/app.rs"]
     assert rg("TODO", tmp_path, ext="py", glob="*.rs", paths=True) == []
     assert [c.cell_id for c in nbrg("foo", tmp_path, include="one.ipynb")] == ["c1"]
@@ -235,7 +235,7 @@ def test_rg_returns_structured_matches_context_and_relative_paths(tmp_path):
     p = Pretty()
     res[1]._repr_pretty_(p, False)
     assert p.texts == [str(res[1])]
-    assert repr(stream) == "RgIter(SearchLine stream)"
+    assert repr(stream) == "RgIter(row stream)"
     assert str(stream) == repr(stream)
 
 
