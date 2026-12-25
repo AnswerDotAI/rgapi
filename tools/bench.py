@@ -11,39 +11,21 @@ from rgapi import rg as rgapi_rg
 
 PATTERN = "needle_rgapi_bench"
 REPEATS = 7
-LARGE_FILES = 6
-LARGE_FILE_BYTES = 2_000_000
-SMALL_FILES = 800
-SMALL_FILE_BYTES = 1_500
-SMALL_REPEATS_PER_TIMING = 30
+# Directory, filename, file count, target bytes, matching indices, searches per timing.
+FIXTURES = (
+    ("large", "large_{:02}.txt", 6, 2_000_000, (1,4), 1),
+    ("many-small", "small_{:04}.txt", 800, 1_500, (123,654), 1),
+    ("tiny", "tiny_{}.txt", 8, 400, (3,), 30),
+)
 
 
-def write_text_file(path, target_bytes, match=False):
+def make_fixture(directory, filename, count, size, hits):
+    directory.mkdir()
     line = "alpha beta gamma delta epsilon zeta eta theta iota kappa\n"
-    chunk = line * max(1, target_bytes // len(line))
-    if match: chunk += f"{PATTERN} only here\n"
-    path.write_text(chunk)
-
-
-def make_large_dir(root):
-    d = root/"large"
-    d.mkdir()
-    for i in range(LARGE_FILES): write_text_file(d/f"large_{i:02}.txt", LARGE_FILE_BYTES, match=i in (1, 4))
-    return d
-
-
-def make_many_small_dir(root):
-    d = root/"many-small"
-    d.mkdir()
-    for i in range(SMALL_FILES): write_text_file(d/f"small_{i:04}.txt", SMALL_FILE_BYTES, match=i in (123, 654))
-    return d
-
-
-def make_tiny_dir(root):
-    d = root/"tiny"
-    d.mkdir()
-    for i in range(8): write_text_file(d/f"tiny_{i}.txt", 400, match=i == 3)
-    return d
+    text = line * max(1, size // len(line))
+    for i in range(count):
+        content = text + f"{PATTERN} only here\n" if i in hits else text
+        (directory/filename.format(i)).write_text(content)
 
 
 def rg_cli(root, pattern):
@@ -63,22 +45,20 @@ def bench_one(name, func, root, pattern, number=1):
 
 
 def bench(root, pattern):
-    large = make_large_dir(root)
-    many_small = make_many_small_dir(root)
-    tiny = make_tiny_dir(root)
-
-    # Warm imports, dynamic libraries, and disk caches before timing.
-    rgapi(large, pattern)
-    rg_cli(large, pattern)
-
     print(f"fixture: {root}")
     print(f"pattern: {pattern}")
-    print(f"large files: {LARGE_FILES} x {LARGE_FILE_BYTES:,} bytes")
-    print(f"many small files: {SMALL_FILES} x {SMALL_FILE_BYTES:,} bytes")
+    for name, filename, count, size, hits, number in FIXTURES:
+        make_fixture(root/name, filename, count, size, hits)
+        if number==1: print(f"{name.replace('-', ' ')} files: {count} x {size:,} bytes")
     print(f"repeats: {REPEATS}\n")
 
-    for label, fixture, number in [("large", large, 1), ("many-small", many_small, 1), ("tiny x30", tiny, SMALL_REPEATS_PER_TIMING)]:
-        for name, func in [("rg", rg_cli), ("rgapi", rgapi)]: bench_one(f"{name} {label}", func, fixture, pattern, number)
+    # Warm imports, dynamic libraries, and disk caches before timing.
+    rgapi(root/'large', pattern)
+    rg_cli(root/'large', pattern)
+
+    for name, *_, number in FIXTURES:
+        label = name if number==1 else f"{name} x{number}"
+        for program, func in [("rg", rg_cli), ("rgapi", rgapi)]: bench_one(f"{program} {label}", func, root/name, pattern, number)
         print()
 
 
