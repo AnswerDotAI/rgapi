@@ -79,7 +79,7 @@ def _walk(
     skip_dir_re:str|None=None, # Directory regex used to prune traversal
 ):
     roots = [root] if isinstance(root, (str, PathLike)) else root
-    return dict(roots=[Path(r).expanduser() for r in roots], includes=listify(include)+listify(glob), excludes=listify(exclude),
+    return dict(roots=list(map(_fs_path, roots)), includes=listify(include)+listify(glob), excludes=listify(exclude),
         exts=listify(ext), hidden=hidden, ignore=ignore, max_depth=max_depth, min_depth=min_depth,
         max_filesize=max_filesize, follow_links=follow_links, same_file_system=same_file_system, path_re=path_re, skip_path_re=skip_path_re,
         skip_dirs=listify(skip_dir), skip_dir_re=skip_dir_re)
