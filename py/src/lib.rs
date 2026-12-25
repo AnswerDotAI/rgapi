@@ -255,7 +255,7 @@ fn search_path_py(
 fn rg_py<'py>(
     py: Python<'py>, walk: WalkOptions, pattern: String, case_sensitive: Option<bool>, smart_case: bool, before_context: usize, after_context: usize,
     lnhash: bool, timeout_ms: Option<u64>, callback: Option<Callback>) -> PyResult<Bound<'py, PyAny>> {
-    let opts = RgOptions { walk: walk.0, pattern, case_sensitive, smart_case, before_context, after_context };
+    let opts = RgOptions { walk: walk.0, pattern, case_sensitive, smart_case, before_context, after_context, ..RgOptions::default() };
     deliver(py, rg_iter_core(&opts), move |line| search_line_py(line, lnhash), timeout_ms, callback)
 }
 
@@ -263,14 +263,14 @@ fn rg_py<'py>(
 fn block_search_py<'py>(
     py: Python<'py>, walk: WalkOptions, pattern: String, case_sensitive: Option<bool>, smart_case: bool, before_context: usize, after_context: usize,
     timeout_ms: Option<u64>, callback: Option<Callback>) -> PyResult<Bound<'py, PyAny>> {
-    let opts = RgOptions { walk: walk.0, pattern, case_sensitive, smart_case, before_context, after_context };
+    let opts = RgOptions { walk: walk.0, pattern, case_sensitive, smart_case, before_context, after_context, ..RgOptions::default() };
     deliver(py, block_iter_core(&opts), block_row, timeout_ms, callback)
 }
 #[pyfunction(name = "rg_iter")]
 fn rg_iter_py(
     walk: WalkOptions, pattern: String, case_sensitive: Option<bool>, smart_case: bool, before_context: usize, after_context: usize, lnhash: bool
 ) -> PyResult<RowIter> {
-    let opts = RgOptions { walk: walk.0, pattern, case_sensitive, smart_case, before_context, after_context };
+    let opts = RgOptions { walk: walk.0, pattern, case_sensitive, smart_case, before_context, after_context, ..RgOptions::default() };
     Ok(RowIter::new(rg_iter_core(&opts).map_err(value_error)?, move |line| search_line_py(line, lnhash)))
 }
 
@@ -304,13 +304,13 @@ fn nb_row(cell: NbCell) -> NbRow {
 fn nb_search_py<'py>(
     py: Python<'py>, walk: WalkOptions, pattern: String, case_sensitive: Option<bool>, smart_case: bool, cell_context: usize, multiline: bool,
     timeout_ms: Option<u64>, callback: Option<Callback>) -> PyResult<Bound<'py, PyAny>> {
-    let opts = NbOptions { walk: walk.0, pattern, case_sensitive, smart_case, cell_context, multiline };
+    let opts = NbOptions { walk: walk.0, pattern, case_sensitive, smart_case, cell_context, multiline, ..NbOptions::default() };
     deliver(py, nb_iter_core(&opts), nb_row, timeout_ms, callback)
 }
 
 #[pyfunction(name = "nb_iter")]
 fn nb_iter_py(walk: WalkOptions, pattern: String, case_sensitive: Option<bool>, smart_case: bool, cell_context: usize, multiline: bool) -> PyResult<RowIter> {
-    let opts = NbOptions { walk: walk.0, pattern, case_sensitive, smart_case, cell_context, multiline };
+    let opts = NbOptions { walk: walk.0, pattern, case_sensitive, smart_case, cell_context, multiline, ..NbOptions::default() };
     Ok(RowIter::new(nb_iter_core(&opts).map_err(value_error)?, nb_row))
 }
 

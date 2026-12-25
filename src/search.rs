@@ -25,15 +25,17 @@ pub struct SearchLine { pub kind: SearchKind, pub path: String, pub line_number:
 
 #[derive(Debug, Clone, Default)]
 pub struct RgOptions {
-    pub walk: WalkOptions, pub pattern: String, pub case_sensitive: Option<bool>, pub smart_case: bool, pub before_context: usize, pub after_context: usize
+    pub walk: WalkOptions, pub pattern: String, pub case_sensitive: Option<bool>, pub smart_case: bool, pub before_context: usize, pub after_context: usize,
+    /// Maximum matching lines (or blocks in `block_iter`) per file.
+    pub max_count: Option<usize>,
 }
 
 pub fn rg(opts: &RgOptions) -> Result<Vec<SearchLine>, RgApiError> { rg_iter(opts)?.collect() }
 
 pub fn rg_iter(opts: &RgOptions) -> Result<RgIter, RgApiError> {
     let matcher = compile_regex(&opts.pattern, opts.case_sensitive, opts.smart_case, false)?;
-    let (before, after) = (opts.before_context, opts.after_context);
-    content_iter(&opts.walk, move |path, rel, cancel| search_path_cancelable(path, rel, &matcher, before, after, Some(cancel)))
+    let (before, after, max_count) = (opts.before_context, opts.after_context, opts.max_count);
+    content_iter(&opts.walk, move |path, rel, cancel| search_path_cancelable(path, rel, &matcher, before, after, max_count, Some(cancel)))
 }
 
 pub type RgIter = StreamIter<SearchLine>;
@@ -52,18 +54,20 @@ fn searcher(before_context: usize, after_context: usize) -> SearcherBuilder {
 
 pub fn search_path(
     path: &Path, display_path: String, matcher: impl Borrow<RegexMatcher>, before_context: usize, after_context: usize) -> Result<Vec<SearchLine>, RgApiError> {
-    search_path_cancelable(path, display_path, matcher.borrow(), before_context, after_context, None)
+    search_path_cancelable(path, display_path, matcher.borrow(), before_context, after_context, None, None)
 }
 
 fn search_path_cancelable(
-    path: &Path, display_path: String, matcher: &RegexMatcher, before_context: usize, after_context: usize, cancel: Option<&AtomicBool>
-) -> Result<Vec<SearchLine>, RgApiError> {
+    path: &Path, display_path: String, matcher: &RegexMatcher, before_context: usize, after_context: usize, max_count: Option<usize>,
+    cancel: Option<&AtomicBool>) -> Result<Vec<SearchLine>, RgApiError> {
+    if max_count == Some(0) { return Ok(Vec::new()); }
     let mut out = Vec::new();
     let sink = CollectSink { path: display_path, matcher, lines: &mut out, cancel };
     let file = std::fs::File::open(path).map_err(|err| RgApiError::unreadable(path, &err))?;
-    match searcher(before_context, after_context).binary_detection(BinaryDetection::quit(0)).build().search_file(matcher, &file, sink) {
-        Ok(()) => Ok(out), Err(SearchError::InvalidUtf8) => Ok(Vec::new()), Err(err) => Err(RgApiError::new(err.to_string()))
-    }
+    match searcher(before_context, after_context).max_matches(max_count.map(|n| n as u64)).binary_detection(BinaryDetection::quit(0)).build()
+        .search_file(matcher, &file, sink) {
+            Ok(()) => Ok(out), Err(SearchError::InvalidUtf8) => Ok(Vec::new()), Err(err) => Err(RgApiError::new(err.to_string()))
+        }
 }
 
 /// Search `text`. Pass a borrowed matcher to search many texts, since a clone starts with empty regex caches.

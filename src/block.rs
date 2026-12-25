@@ -24,7 +24,9 @@ fn split_blocks(text: &str) -> Vec<Block<'_>> {
     runs.map(|run| Block { start: run[0].0, lines: run.iter().map(|(_, line)| *line).collect() }).collect()
 }
 
-fn process_file(path: String, bytes: &[u8], matcher: &RegexMatcher, before_context: usize, after_context: usize) -> Result<Vec<SearchBlock>, RgApiError> {
+fn process_file(
+    path: String, bytes: &[u8], matcher: &RegexMatcher, before_context: usize, after_context: usize, max_count: Option<usize>
+) -> Result<Vec<SearchBlock>, RgApiError> {
     if bytes.contains(&0) { return Ok(Vec::new()); }
     let Ok(text) = str::from_utf8(bytes) else { return Ok(Vec::new()) };
     let hits = search_text(path.clone(), text, matcher, 0, 0, false)?;
@@ -35,6 +37,7 @@ fn process_file(path: String, bytes: &[u8], matcher: &RegexMatcher, before_conte
         let i = blocks.partition_point(|b| b.end() < hit.line_number);
         if blocks.get(i).is_some_and(|b| b.start <= hit.line_number) { matched[i].push(hit); }
     }
+    if let Some(n) = max_count { matched.iter_mut().filter(|m| !m.is_empty()).skip(n).for_each(Vec::clear); }
     Ok(with_context(blocks, matched, before_context, after_context).map(|(block_index, b, kind, matches)| SearchBlock { path: path.clone(), block_index,
             start_line: b.start, end_line: b.end(), start_lnhash: format_lnhash(b.start, b.lines[0]),
             end_lnhash: format_lnhash(b.end(), b.lines[b.lines.len() - 1]), kind, source: b.lines.join("\n"), matches }).collect())
@@ -44,9 +47,10 @@ pub type BlockIter = StreamIter<SearchBlock>;
 
 pub fn block_iter(opts: &RgOptions) -> Result<BlockIter, RgApiError> {
     let matcher = compile_regex(&opts.pattern, opts.case_sensitive, opts.smart_case, false)?;
-    let (before, after) = (opts.before_context, opts.after_context);
+    let (before, after, max_count) = (opts.before_context, opts.after_context, opts.max_count);
     content_iter(&opts.walk, move |path, rel, _| {
+        if max_count == Some(0) { return Ok(Vec::new()); }
         let bytes = fs::read(path).map_err(|err| RgApiError::unreadable(path, &err))?;
-        process_file(rel, &bytes, &matcher, before, after)
+        process_file(rel, &bytes, &matcher, before, after, max_count)
     })
 }

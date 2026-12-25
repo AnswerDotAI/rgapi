@@ -85,7 +85,9 @@ pub fn cell_refs(cell: &Value) -> CellRefs {
 
 #[derive(Debug, Clone, Default)]
 pub struct NbOptions {
-    pub walk: WalkOptions, pub pattern: String, pub case_sensitive: Option<bool>, pub smart_case: bool, pub cell_context: usize, pub multiline: bool
+    pub walk: WalkOptions, pub pattern: String, pub case_sensitive: Option<bool>, pub smart_case: bool, pub cell_context: usize, pub multiline: bool,
+    /// Maximum matching cells per file.
+    pub max_count: Option<usize>,
 }
 
 /// One emitted cell (a match, or context for a match).
@@ -116,26 +118,26 @@ struct RawCell {
 }
 
 impl RawCell {
-    fn text(&self, append_reply: bool) -> String {
-        let mut text = self.source.text();
-        if append_reply {
-            let mut rich = self.outputs.iter().filter(|o| matches!(o.output_type.as_str(), "display_data" | "execute_result"));
-            if let Some(reply) = rich.find_map(|o| o.data.as_ref()?.markdown.as_ref()) {
-                let reply = reply.text();
-                if !reply.is_empty() {
-                    text.push('\n');
-                    text.push_str(&reply);
-                }
+    fn into_parsed(self, index: usize, replies: bool) -> ParsedCell {
+        let (solveit_ai, nbdev) = match self.metadata {
+            Some(m) => (m.solveit_ai, match m.nbdev {
+                Value::Object(map) => map.into_iter().filter_map(|(k, v)| match v {
+                    Value::String(s) => Some((k, s)), Value::Bool(b) => Some((k, b.to_string())), _ => None
+                }).collect(),
+                _ => BTreeMap::new(),
+            }),
+            None => (false, BTreeMap::new()),
+        };
+        let id = match self.id { Some(Value::String(s)) => s, Some(v) => v.to_string(), None => index.to_string() };
+        let mut source = self.source.into_text();
+        if replies && solveit_ai {
+            let mut rich = self.outputs.into_iter().filter(|o| matches!(o.output_type.as_str(), "display_data" | "execute_result"));
+            if let Some(reply) = rich.find_map(|o| o.data?.markdown).map(Source::into_text).filter(|s| !s.is_empty()) {
+                source.push('\n');
+                source.push_str(&reply);
             }
         }
-        text
-    }
-    fn id_string(&self, index: usize) -> String { match &self.id { Some(Value::String(s)) => s.clone(), Some(v) => v.to_string(), None => index.to_string() } }
-    fn nbdev_meta(&self) -> BTreeMap<String, String> {
-        let Some(Value::Object(map)) = self.metadata.as_ref().map(|m| &m.nbdev) else { return BTreeMap::new(); };
-        map.iter().filter_map(|(k, v)| match v {
-            Value::String(s) => Some((k.clone(), s.clone())), Value::Bool(b) => Some((k.clone(), b.to_string())), _ => None
-        }).collect()
+        ParsedCell { id, cell_type: self.cell_type.unwrap_or_default(), source, nbdev, solveit_ai }
     }
 }
 
@@ -145,7 +147,7 @@ impl RawCell {
 enum Source { Lines(Vec<String>), Text(String), #[default] Empty }
 
 impl Source {
-    fn text(&self) -> String { match self { Source::Lines(v) => v.concat(), Source::Text(s) => s.clone(), Source::Empty => String::new() } }
+    fn into_text(self) -> String { match self { Source::Lines(v) => v.concat(), Source::Text(s) => s, Source::Empty => String::new() } }
 }
 
 pub struct ParsedNb { pub language: Option<String>, pub cells: Vec<ParsedCell> }
@@ -164,11 +166,7 @@ pub fn read_notebook(path: &Path) -> Result<ParsedNb, RgApiError> { notebook(pat
 fn parse(bytes: &[u8], replies: bool) -> Result<ParsedNb, RgApiError> {
     let raw: RawNb = serde_json::from_slice(bytes).map_err(|err| RgApiError::new(err.to_string()))?;
     let language = raw.metadata["kernelspec"]["language"].as_str().or_else(|| raw.metadata["language_info"]["name"].as_str()).map(str::to_owned);
-    let cells = raw.cells.into_iter().enumerate().map(|(index, cell)| {
-        let solveit_ai = cell.metadata.as_ref().is_some_and(|m| m.solveit_ai);
-        ParsedCell { id: cell.id_string(index), source: cell.text(replies && solveit_ai), nbdev: cell.nbdev_meta(), solveit_ai,
-            cell_type: cell.cell_type.unwrap_or_default() }
-    }).collect();
+    let cells = raw.cells.into_iter().enumerate().map(|(index, cell)| cell.into_parsed(index, replies)).collect();
     Ok(ParsedNb { language, cells })
 }
 
@@ -177,8 +175,20 @@ fn notebook(path: &Path, replies: bool) -> Result<ParsedNb, RgApiError> {
     parse(&bytes, replies).map_err(|err| RgApiError::skipped(format!("{}: {err}", path.display()), false))
 }
 
-fn process_file(disp: String, nb: ParsedNb, matcher: &RegexMatcher, cell_context: usize, multiline: bool) -> Result<Vec<NbCell>, RgApiError> {
-    let hits = nb.cells.iter().map(|cell| search_text(disp.clone(), &cell.source, matcher, 0, 0, multiline)).collect::<Result<_, _>>()?;
+fn process_file(
+    disp: String, mut nb: ParsedNb, matcher: &RegexMatcher, cell_context: usize, multiline: bool, max_count: Option<usize>) -> Result<Vec<NbCell>, RgApiError> {
+    let (mut hits, mut matched) = (Vec::with_capacity(nb.cells.len()), 0usize);
+    for cell in &nb.cells {
+        let h = search_text(disp.clone(), &cell.source, matcher, 0, 0, multiline)?;
+        if !h.is_empty() { matched += 1; }
+        hits.push(h);
+        if max_count.is_some_and(|n| matched >= n) {
+            let end = hits.len().saturating_add(cell_context).min(nb.cells.len());
+            hits.resize_with(end, Vec::new);
+            nb.cells.truncate(end);
+            break;
+        }
+    }
     Ok(with_context(nb.cells, hits, cell_context, cell_context).map(|(cell_index, cell, kind, matches)| NbCell { path: disp.clone(), cell_index,
             cell_id: cell.id, cell_type: cell.cell_type, kind, source: cell.source, matches, nbdev: cell.nbdev }).collect())
 }
@@ -187,15 +197,18 @@ pub fn nb_search_file(
     path: &Path, display_path: String, pattern: &str, case_sensitive: Option<bool>, smart_case: bool, cell_context: usize, multiline: bool
 ) -> Result<Vec<NbCell>, RgApiError> {
     let matcher = compile_regex(pattern, case_sensitive, smart_case, multiline)?;
-    process_file(display_path, notebook(path, true)?, &matcher, cell_context, multiline)
+    process_file(display_path, notebook(path, true)?, &matcher, cell_context, multiline, None)
 }
 
 pub type NbIter = StreamIter<NbCell>;
 
 pub fn nb_iter(opts: &NbOptions) -> Result<NbIter, RgApiError> {
     let matcher = compile_regex(&opts.pattern, opts.case_sensitive, opts.smart_case, opts.multiline)?;
-    let (cell_context, multiline) = (opts.cell_context, opts.multiline);
-    content_iter(&opts.walk, move |path, rel, _| process_file(rel, notebook(path, true)?, &matcher, cell_context, multiline))
+    let (cell_context, multiline, max_count) = (opts.cell_context, opts.multiline, opts.max_count);
+    content_iter(&opts.walk, move |path, rel, _| {
+        if max_count == Some(0) { return Ok(Vec::new()); }
+        process_file(rel, notebook(path, true)?, &matcher, cell_context, multiline, max_count)
+    })
 }
 
 pub fn nb_search(opts: &NbOptions) -> Result<Vec<NbCell>, RgApiError> { nb_iter(opts)?.collect() }
