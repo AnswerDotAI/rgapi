@@ -65,7 +65,10 @@ pub fn find_iter_with(opts: &FindOptions, walk_root_links: bool) -> Result<FindI
         }
     }
     let opts = opts.clone();
-    Ok(spawn_walk(roots, base, walk, filters, ready, move |dent, base, filters, _| find_entry(dent, base, filters, pattern.as_ref(), &opts)))
+    Ok(spawn_walk(roots, base, walk, filters, ready, move || {
+        let (pattern, opts) = (pattern.clone(), opts.clone());
+        move |dent, base, filters, _| find_entry(dent, base, filters, pattern.as_ref(), &opts)
+    }))
 }
 
 pub struct StreamIter<T> { rx: mpsc::Receiver<Result<T, RgApiError>>, cancel: Arc<AtomicBool>, worker: Option<JoinHandle<()>>, skip_denied: bool }
@@ -119,45 +122,58 @@ impl<T> Iterator for StreamIter<T> {
 
 impl<T> Drop for StreamIter<T> { fn drop(&mut self) { self.cancel(); } }
 
-pub(crate) fn content_iter<T: Send + 'static>(
-    walk: &WalkOptions, scan: impl Fn(&Path, String, &AtomicBool) -> Result<Vec<T>, RgApiError> + Send + Sync + Clone + 'static
-) -> Result<StreamIter<T>, RgApiError> {
+pub(crate) fn content_iter<T, S>(walk: &WalkOptions, mut make_scan: impl FnMut() -> S + Send + 'static) -> Result<StreamIter<T>, RgApiError> where
+    T: Send + 'static, S: FnMut(&Path, String, &AtomicBool) -> Result<Vec<T>, RgApiError> + Send {
     let (roots, base) = resolve_roots(walk, true, false)?;
     let filters = Arc::new(PathFilters::new(walk)?);
     let max_depth = walk.max_depth;
-    Ok(spawn_walk(roots, base, walk, filters, Vec::new(), move |entry, base, filters, cancel| {
-        let dent = match entry { Ok(dent) => dent, Err(err) => return entry_err(err, max_depth).map_or(Ok(Vec::new()), Err) };
-        if !dent.file_type().is_some_and(|ft| ft.is_file()) { return Ok(Vec::new()); }
-        let path = dent.path();
-        let rel = rel_path(base, path);
-        if !filters.path_allowed(Path::new(&rel))? { return Ok(Vec::new()); }
-        scan(path, rel, cancel)
+    Ok(spawn_walk(roots, base, walk, filters, Vec::new(), move || {
+        let mut scan = make_scan();
+        move |entry, base, filters, cancel| {
+            let dent = match entry { Ok(dent) => dent, Err(err) => return entry_err(err, max_depth).map_or(Ok(Vec::new()), Err) };
+            if !dent.file_type().is_some_and(|ft| ft.is_file()) { return Ok(Vec::new()); }
+            let path = dent.path();
+            let rel = rel_path(base, path);
+            if !filters.path_allowed(Path::new(&rel))? { return Ok(Vec::new()); }
+            scan(path, rel, cancel)
+        }
     }))
 }
 
-fn spawn_walk<T, I, F>(roots: Vec<PathBuf>, base: PathBuf, walk: &WalkOptions, filters: Arc<PathFilters>, ready: Vec<T>, entry: F) -> StreamIter<T> where
-    T: Send + 'static, I: IntoIterator<Item = T>,
-    F: Fn(Result<DirEntry, ignore::Error>, &Path, &PathFilters, &AtomicBool) -> Result<I, RgApiError> + Send + Sync + Clone + 'static {
+fn spawn_walk<T, I, F, M>(roots: Vec<PathBuf>, base: PathBuf, walk: &WalkOptions, filters: Arc<PathFilters>, ready: Vec<T>, mut make_entry: M) -> StreamIter<T>
+where T: Send + 'static, I: IntoIterator<Item = T>, F: FnMut(Result<DirEntry, ignore::Error>, &Path, &PathFilters, &AtomicBool) -> Result<I, RgApiError> + Send,
+    M: FnMut() -> F + Send + 'static {
     let cancel = Arc::new(AtomicBool::new(false));
-    let worker_cancel = cancel.clone();
     let (tx, rx) = mpsc::sync_channel(8192);
+    if roots.is_empty() {
+        let worker = thread::spawn(move || { for item in ready { if tx.send(Ok(item)).is_err() { return; } } });
+        return StreamIter::new(rx, cancel, Some(worker));
+    }
+    let worker_cancel = cancel.clone();
+    let quit = Arc::new(AtomicBool::new(false));
     let mut walker = WalkBuilder::from_iter(&roots);
     walker.standard_filters(walk.ignore).hidden(!walk.hidden).require_git(false).max_depth(walk.max_depth).min_depth(walk.min_depth)
         .max_filesize(walk.max_filesize).follow_links(walk.follow_links).same_file_system(walk.same_file_system);
     if walk.ignore { walker.add_custom_ignore_filename(".rgignore"); }
-    let (dir_tx, dir_base, dir_filters) = (tx.clone(), base.clone(), filters.clone());
+    let (dir_tx, dir_base, dir_filters, dir_quit) = (tx.clone(), base.clone(), filters.clone(), quit.clone());
     walker.filter_entry(move |entry| {
-        dir_filters.entry_allowed(&dir_base, entry).unwrap_or_else(|err| { let _ = dir_tx.send(Err(err)); false })
+        if dir_quit.load(Ordering::Relaxed) { return false; }
+        dir_filters.entry_allowed(&dir_base, entry).unwrap_or_else(|err| {
+            let fatal = !err.is_skipped();
+            let _ = dir_tx.send(Err(err));
+            if fatal { dir_quit.store(true, Ordering::Relaxed); }
+            false
+        })
     });
     let worker = thread::spawn(move || {
         for item in ready { if tx.send(Ok(item)).is_err() { return; } }
         // Nested roots reach some paths twice.
         let seen = roots.iter().any(|a| roots.iter().any(|b| a != b && a.starts_with(b))).then(|| Mutex::new(HashSet::new()));
-        let (tx, base, filters, cancel, seen) = (&tx, &base, &filters, &*worker_cancel, &seen);
+        let (tx, base, filters, cancel, quit, seen) = (&tx, &base, &filters, &*worker_cancel, &*quit, &seen);
         walker.build_parallel().run(|| {
-            let entry = entry.clone(); // Each clone of a regex has its own caches.
+            let mut entry = make_entry(); // Each worker builds its own searcher and regex caches.
             Box::new(move |dent| {
-                if cancel.load(Ordering::Relaxed) { return WalkState::Quit; }
+                if cancel.load(Ordering::Relaxed) || quit.load(Ordering::Relaxed) { return WalkState::Quit; }
                 if let Ok(d) = &dent {
                     if d.depth() == 0 && d.file_type().is_some_and(|ft| ft.is_dir()) { return WalkState::Continue; }
                     if let Some(seen) = seen && !seen.lock().unwrap().insert(d.path().to_path_buf()) { return WalkState::Continue; }

@@ -207,7 +207,7 @@ impl RegexPy {
     fn is_match(&self, text: &str) -> PyResult<bool> { self.matcher.is_match_str(text).map_err(value_error) }
     /// Return UTF-8 byte `(start, end)` match spans across `text`.
     fn finditer(&self, text: &str) -> PyResult<Vec<(usize, usize)>> {
-        spans_for(&self.matcher, text.as_bytes()).map(|spans| spans.into_iter().map(|m| (m.start, m.end)).collect()).map_err(value_error)
+        spans_for(&self.matcher, text).map(|spans| spans.into_iter().map(|m| (m.start, m.end)).collect()).map_err(value_error)
     }
     fn __repr__(&self) -> String {
         let mut args = vec![format!("{:?}", self.pattern)];

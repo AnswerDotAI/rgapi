@@ -5,32 +5,29 @@ Each `SearchBlock` groups contiguous non-blank lines containing one or more matc
 # - order: 3
 # - title: Block summaries
 
+from bisect import bisect_left, bisect_right
+from dataclasses import dataclass
 from . import MAXLEN, _Results, _mk_results, _preview
 
 __all__ = ["SearchBlock", "BlockResults"]
 
 
+@dataclass(eq=False)
 class SearchBlock:
     """A blank-line-delimited source block containing a match, or context for one.
 
     The display format is `path:start-end:source`, with `-` in place of the last colon on context rows. Hashed locations use `start_lnhash,end_lnhash` (or one hash for a single line). Newline runs display as `¶` while keeping indentation; `maxlen` limits the displayed preview, not the stored `source`."""
-    def __init__(
-        self,
-        path:str,              # Relative path label for the file
-        block_index:int,       # 0-based index of this block within `path`
-        start_line:int,        # 1-based first line number of the block
-        end_line:int,          # 1-based last line number of the block
-        start_lnhash:str,      # Hash-verified `lineno|hash|` address of `start_line`
-        end_lnhash:str,        # Hash-verified `lineno|hash|` address of `end_line`
-        kind:str,              # `'match'` or `'context'`
-        source:str,            # Full source text of the block
-        matches:list,          # Matching `SearchLine` rows within this block
-        maxlen:int=MAXLEN,     # Maximum source characters shown in `str()`
-        display_lnhash:bool=False, # Format locations with `lnhash` addresses instead of line numbers
-    ):
-        self.path,self.block_index,self.start_line,self.end_line = path,block_index,start_line,end_line
-        self.start_lnhash,self.end_lnhash,self.display_lnhash = start_lnhash,end_lnhash,display_lnhash
-        self.kind,self.source,self.matches,self.maxlen = kind,source,matches,maxlen
+    path:str               # Relative path label for the file
+    block_index:int        # 0-based index of this block within `path`
+    start_line:int         # 1-based first line number of the block
+    end_line:int           # 1-based last line number of the block
+    start_lnhash:str       # Hash-verified `lineno|hash|` address of `start_line`
+    end_lnhash:str         # Hash-verified `lineno|hash|` address of `end_line`
+    kind:str               # `'match'` or `'context'`
+    source:str             # Full source text of the block
+    matches:list           # Matching `SearchLine` rows within this block
+    maxlen:int=MAXLEN      # Maximum source characters shown in `str()`
+    display_lnhash:bool=False  # Format locations with `lnhash` addresses instead of line numbers
 
     def asdict(self) -> dict:
         "Return all block fields (with `matches` converted via `asdict()`) as a plain `dict`."
@@ -55,12 +52,12 @@ class BlockResults(_Results):
 
 def _cap_blocks(blocks, max_results, before_context, after_context):
     if max_results is None: return blocks,False
-    matches = [b for b in blocks if b.kind == "match"]
+    matches = [(b.path,b.block_index) for b in blocks if b.kind == "match"]
     kept = matches[:max_results]
-    keys = {(b.path,b.block_index) for b in kept}
     def _keep(b):
-        if b.kind == "match": return (b.path,b.block_index) in keys
-        return any(b.path == m.path and m.block_index-before_context <= b.block_index <= m.block_index+after_context for m in kept)
+        lo = hi = b.block_index
+        if b.kind == "context": lo,hi = lo-after_context,hi+before_context
+        return bisect_left(kept, (b.path,lo)) < bisect_right(kept, (b.path,hi))
     return [b for b in blocks if _keep(b)],len(matches)>max_results
 
 def _block_post(rows, timed_out, max_results, before_context, after_context, maxlen, display_lnhash=False):

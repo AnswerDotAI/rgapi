@@ -43,3 +43,11 @@ fn max_count_caps_matched_cells_and_lines() {
     assert!(rg_at(0, Some(0)).is_empty() && blk_at(Some(0)).is_empty() && nb_at(0, Some(0)).is_empty());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn heading_line_skips_blank_and_directives() {
+    assert_eq!(rgapi::heading_line("\n#| hide\n## Intro\nbody"), Some((2, "## Intro")));
+    assert_eq!(rgapi::heading_level("\n#| hide\n## Intro\nbody"), 2);
+    assert_eq!(rgapi::heading_line("  #| not directive\n# Title"), None);
+    assert_eq!(rgapi::heading_line("## !not word"), None);
+}
