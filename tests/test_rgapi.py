@@ -276,10 +276,10 @@ def test_rg_summary_groups_blocks_with_block_context(tmp_path):
     assert hblock.asdict()["start_lnhash"] == hblock.start_lnhash
 
     (tmp_path/"a.py").write_text("before\n\nTODO one\n\nbetween\n\nTODO two\n\nafter\n")
-    limited = rg("TODO", tmp_path, summary=True, context=1, max_results=1)
+    limited = rg("TODO", tmp_path, summary=True, before_context=1, after_context=3, max_results=1)
     assert limited.stop_reason == "max_results"
     assert [(b.kind,b.source) for b in limited] == [
-        ("context","before"), ("match","TODO one"), ("context","between")]
+        ("context","before"), ("match","TODO one"), ("context","between"), ("context","after")]
 
 @pytest.mark.parametrize("pattern", ["TODO", r"(TO)D(?!X)O"])
 def test_search_path_skips_binary_and_invalid_utf8(tmp_path, pattern):
@@ -799,3 +799,5 @@ def test_line_anchor_spans(tmp_path):
     assert [r.matches for r in rgstr(r"foo$", "foo\nbar foo")] == [[(0, 3)], [(4, 7)]]
     (tmp_path/"crlf.txt").write_bytes(b"foo\r\nbar foo\r\n")
     assert sorted((r.line_number, r.line, r.matches) for r in rg(r"foo$", tmp_path/"crlf.txt")) == [(1, "foo", [(0, 3)]), (2, "bar foo", [(4, 7)])]
+    assert [r.matches for r in rgstr(r".*", "foo\nbar\n")] == [[(0, 3)], [(0, 3)]]
+    assert rg(r"^", tmp_path/"a.txt", count=True) == 4 and rg(r"$", tmp_path/"a.txt", count=True) == 4

@@ -8,18 +8,21 @@ use crate::RegexMatcher;
 use fancy_regex::Regex;
 use serde::Deserialize;
 
-use crate::search::{SearchLine, search_text, with_context};
+use crate::search::{SearchLine, search_text_with, text_searcher, with_context};
 use crate::walk::{StreamIter, WalkOptions, content_iter};
 use crate::{RgApiError, compile_regex};
+use grep_searcher::Searcher;
 
 static HEADING_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^#{1,6} \w").unwrap());
 
-/// Heading level of the first nonblank line after skipping `#|` directives; zero unless it matches `^#{1,6} \w`.
-pub fn heading_level(source: &str) -> usize {
-    let line = source.lines().find(|l| !l.trim().is_empty() && !l.starts_with("#|")).unwrap_or("");
-    if !HEADING_RE.is_match(line).unwrap_or(false) { return 0; }
-    line.bytes().take_while(|&b| b == b'#').count()
+/// Heading level and line of the first nonblank line after skipping `#|` directives, if it matches `^#{1,6} \w`.
+pub fn heading_line(source: &str) -> Option<(usize, &str)> {
+    let line = source.lines().find(|l| !l.trim().is_empty() && !l.starts_with("#|"))?;
+    HEADING_RE.is_match(line).unwrap_or(false).then(|| (line.bytes().take_while(|&b| b == b'#').count(), line))
 }
+
+/// Heading level of the first nonblank line after skipping `#|` directives; zero unless it matches `^#{1,6} \w`.
+pub fn heading_level(source: &str) -> usize { heading_line(source).map_or(0, |(lvl, _)| lvl) }
 
 /// A heading and its descendants; a non-heading selects itself. Zero levels represent non-heading cells.
 pub fn section_range(levels: &[usize], idx: usize) -> std::ops::Range<usize> {
@@ -176,10 +179,11 @@ fn notebook(path: &Path, replies: bool) -> Result<ParsedNb, RgApiError> {
 }
 
 fn process_file(
-    disp: String, mut nb: ParsedNb, matcher: &RegexMatcher, cell_context: usize, multiline: bool, max_count: Option<usize>) -> Result<Vec<NbCell>, RgApiError> {
+    searcher: &mut Searcher, disp: String, mut nb: ParsedNb, matcher: &RegexMatcher, cell_context: usize, max_count: Option<usize>
+) -> Result<Vec<NbCell>, RgApiError> {
     let (mut hits, mut matched) = (Vec::with_capacity(nb.cells.len()), 0usize);
     for cell in &nb.cells {
-        let h = search_text(disp.clone(), &cell.source, matcher, 0, 0, multiline)?;
+        let h = search_text_with(searcher, disp.clone(), &cell.source, matcher)?;
         if !h.is_empty() { matched += 1; }
         hits.push(h);
         if max_count.is_some_and(|n| matched >= n) {
@@ -189,6 +193,7 @@ fn process_file(
             break;
         }
     }
+    if matched == 0 { return Ok(Vec::new()); }
     Ok(with_context(nb.cells, hits, cell_context, cell_context).map(|(cell_index, cell, kind, matches)| NbCell { path: disp.clone(), cell_index,
             cell_id: cell.id, cell_type: cell.cell_type, kind, source: cell.source, matches, nbdev: cell.nbdev }).collect())
 }
@@ -197,7 +202,8 @@ pub fn nb_search_file(
     path: &Path, display_path: String, pattern: &str, case_sensitive: Option<bool>, smart_case: bool, cell_context: usize, multiline: bool
 ) -> Result<Vec<NbCell>, RgApiError> {
     let matcher = compile_regex(pattern, case_sensitive, smart_case, multiline)?;
-    process_file(display_path, notebook(path, true)?, &matcher, cell_context, multiline, None)
+    let mut searcher = text_searcher(0, 0, multiline);
+    process_file(&mut searcher, display_path, notebook(path, true)?, &matcher, cell_context, None)
 }
 
 pub type NbIter = StreamIter<NbCell>;
@@ -205,9 +211,12 @@ pub type NbIter = StreamIter<NbCell>;
 pub fn nb_iter(opts: &NbOptions) -> Result<NbIter, RgApiError> {
     let matcher = compile_regex(&opts.pattern, opts.case_sensitive, opts.smart_case, opts.multiline)?;
     let (cell_context, multiline, max_count) = (opts.cell_context, opts.multiline, opts.max_count);
-    content_iter(&opts.walk, move |path, rel, _| {
-        if max_count == Some(0) { return Ok(Vec::new()); }
-        process_file(rel, notebook(path, true)?, &matcher, cell_context, multiline, max_count)
+    content_iter(&opts.walk, move || {
+        let (matcher, mut searcher) = (matcher.clone(), text_searcher(0, 0, multiline));
+        move |path, rel, _| {
+            if max_count == Some(0) { return Ok(Vec::new()); }
+            process_file(&mut searcher, rel, notebook(path, true)?, &matcher, cell_context, max_count)
+        }
     })
 }
 
