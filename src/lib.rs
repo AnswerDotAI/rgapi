@@ -9,10 +9,7 @@ mod walk;
 
 pub use block::{BlockIter, SearchBlock, block_iter};
 pub use matcher::{RegexMatcher, compile_regex};
-pub use nb::{
-    CellRefs, NbCell, NbIter, NbOptions, ParsedCell, ParsedNb, ancestor_indices, cell_refs, heading_level, heading_line, nb_iter, nb_search, nb_search_file,
-    parse_notebook, read_notebook, section_range,
-};
+pub use nb::{NbCell, NbIter, NbOptions, nb_iter, nb_search, nb_search_file};
 pub use search::{MatchSpan, RgIter, RgOptions, SearchKind, SearchLine, rg, rg_iter, search_path, search_text, spans_for};
 pub use walk::{FindIter, FindOptions, PathFilters, StreamIter, WalkOptions, find, find_iter, find_paths, is_ignored, resolve_roots};
 
