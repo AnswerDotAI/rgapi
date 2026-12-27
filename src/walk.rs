@@ -35,40 +35,52 @@ impl Default for WalkOptions {
 #[derive(Debug, Clone)]
 pub struct FindOptions {
     pub walk: WalkOptions, pub pattern: Option<String>, pub files: bool, pub dirs: bool,
+    /// Return symlink entries themselves (default true). Distinct from `walk.follow_links`, which traverses symlinked directories.
+    pub links: bool,
     /// Return special entries (FIFOs, sockets, devices) so callers can handle or reject them.
     pub special_files: bool,
+    /// Walk an explicitly named root symlink to a directory instead of returning the link itself.
+    pub walk_root_links: bool,
 }
 
 impl Default for FindOptions {
-    fn default() -> Self { Self { walk: WalkOptions::default(), pattern: None, files: true, dirs: false, special_files: false } }
+    fn default() -> Self {
+        Self { walk: WalkOptions::default(), pattern: None, files: true, dirs: false, links: true, special_files: false, walk_root_links: false }
+    }
 }
 
 pub fn find(opts: &FindOptions) -> Result<Vec<PathBuf>, RgApiError> { find_iter(opts)?.collect() }
 
+/// Like `find`, returning absolute paths joined to the resolved walk base in one pass.
+pub fn find_paths(opts: &FindOptions) -> Result<Vec<PathBuf>, RgApiError> {
+    let (base, iter) = find_stream(opts)?;
+    iter.map(|r| r.map(|p| base.join(p))).collect()
+}
+
 pub type FindIter = StreamIter<PathBuf>;
 
-pub fn find_iter(opts: &FindOptions) -> Result<FindIter, RgApiError> { find_iter_with(opts, false) }
+pub fn find_iter(opts: &FindOptions) -> Result<FindIter, RgApiError> { find_stream(opts).map(|(_, it)| it) }
 
-/// Like `find_iter`, except that `walk_root_links` walks a root link to a directory instead of returning the link. Paths under that root are reported under the link.
-pub fn find_iter_with(opts: &FindOptions, walk_root_links: bool) -> Result<FindIter, RgApiError> {
+fn find_stream(opts: &FindOptions) -> Result<(PathBuf, FindIter), RgApiError> {
     let walk = &opts.walk;
-    let (roots, base) = resolve_roots(walk, false, walk_root_links)?;
+    let (roots, base) = resolve_roots(walk, false, opts.walk_root_links)?;
     let filters = Arc::new(PathFilters::new(walk)?);
     let pattern = opts.pattern.as_deref().map(|p| RegexMatcher::path(p, true)).transpose()?;
     // The walker follows every root it is given. A link root returned as itself must not reach it.
-    let (links, roots): (Vec<_>, Vec<_>) = roots.into_iter().partition(|r| r.is_symlink() && !walk.follow_links && !(walk_root_links && r.is_dir()));
+    let (links, roots): (Vec<_>, Vec<_>) = roots.into_iter().partition(|r| r.is_symlink() && !walk.follow_links && !(opts.walk_root_links && r.is_dir()));
     let mut ready = Vec::new();
-    if walk.min_depth.unwrap_or(0) == 0 {
+    if opts.links && walk.min_depth.unwrap_or(0) == 0 {
         for link in links {
             let rel = relative_path(&base, &link);
             if find_matches(rel, &filters, pattern.as_ref())? { ready.push(rel.to_path_buf()); }
         }
     }
     let opts = opts.clone();
-    Ok(spawn_walk(roots, base, walk, filters, ready, move || {
+    let iter = spawn_walk(roots, base.clone(), walk, filters, ready, move || {
         let (pattern, opts) = (pattern.clone(), opts.clone());
         move |dent, base, filters, _| find_entry(dent, base, filters, pattern.as_ref(), &opts)
-    }))
+    });
+    Ok((base, iter))
 }
 
 pub struct StreamIter<T> { rx: mpsc::Receiver<Result<T, RgApiError>>, cancel: Arc<AtomicBool>, worker: Option<JoinHandle<()>>, skip_denied: bool }
@@ -195,6 +207,7 @@ fn find_entry(
         Ok(dent) => dent,
         Err(err) => {
             if let Some(path) = dangling_link(&err) {
+                if !opts.links { return Ok(None); }
                 let rel = relative_path(base, path);
                 return Ok(find_matches(rel, filters, pattern)?.then(|| rel.to_path_buf()));
             }
@@ -203,7 +216,7 @@ fn find_entry(
     };
     let path = dent.path();
     let Some(ft) = dent.file_type() else { return Ok(None); };
-    let wanted = if ft.is_file() { opts.files } else if ft.is_dir() { opts.dirs } else { ft.is_symlink() || opts.special_files };
+    let wanted = if ft.is_file() { opts.files } else if ft.is_dir() { opts.dirs } else if ft.is_symlink() { opts.links } else { opts.special_files };
     if !wanted { return Ok(None); }
     let rel = relative_path(base, path);
     Ok(find_matches(rel, filters, pattern)?.then(|| rel.to_path_buf()))
@@ -255,7 +268,7 @@ pub fn resolve_roots(walk: &WalkOptions, canonical: bool, walk_root_links: bool)
     for root in &walk.roots {
         let root = if canonical { normalize_root(root)? } else {
             let r = std::path::absolute(root)?;
-            r.symlink_metadata()?;
+            r.symlink_metadata().map_err(|e| RgApiError::io(root, &e))?;
             r
         };
         if !roots.contains(&root) { roots.push(root); }
@@ -266,6 +279,39 @@ pub fn resolve_roots(walk: &WalkOptions, canonical: bool, walk_root_links: bool)
     let mut base = bases.next().unwrap_or_default();
     for b in bases { while !b.starts_with(&base) && base.pop() {} }
     Ok((roots, base))
+}
+
+fn normalize_absolute(path: &Path) -> Result<PathBuf, RgApiError> {
+    let mut out = PathBuf::new();
+    for c in std::path::absolute(path)?.components() {
+        match c { std::path::Component::CurDir => {} std::path::Component::ParentDir => { out.pop(); } _ => out.push(c.as_os_str()) }
+    }
+    Ok(out)
+}
+
+fn ignore_root(abs: &Path) -> Option<(PathBuf, bool)> {
+    let anc = || abs.ancestors().skip(1).filter(|a| !a.is_symlink());
+    if let Some(git) = anc().find(|a| a.join(".git").exists()) { return Some((git.to_path_buf(), true)); }
+    let has_rule = |d: &Path| [".gitignore", ".ignore", ".rgignore"].iter().any(|f| d.join(f).is_file());
+    if let Some(rule) = anc().filter(|a| has_rule(a)).last() { return Some((rule.to_path_buf(), false)); }
+    if let Ok(cwd) = std::env::current_dir() {
+        if abs.starts_with(&cwd) && abs != cwd { return Some((cwd, false)); }
+        if let Ok(canon) = cwd.canonicalize() && let Some(a) = anc().find(|a| a.canonicalize().ok().as_deref() == Some(canon.as_path())) {
+            return Some((a.to_path_buf(), false));
+        }
+    }
+    anc().find(|a| a.is_dir()).map(|a| (a.to_path_buf(), false))
+}
+
+/// Whether `path` (existing or prospective) is ignored by `.gitignore`, `.ignore`, or `.rgignore` rules.
+pub fn is_ignored(path: &Path) -> Result<bool, RgApiError> {
+    let abs = normalize_absolute(path)?;
+    let Some((root, in_git)) = ignore_root(&abs) else { return Ok(false); };
+    let rel = abs.strip_prefix(&root).unwrap();
+    let is_dir = abs.symlink_metadata().is_ok_and(|m| m.is_dir());
+    let mut builder = WalkBuilder::new(&root);
+    builder.standard_filters(true).hidden(false).require_git(in_git).add_custom_ignore_filename(".rgignore");
+    Ok(builder.build_matchers().remove(0).matched(rel, is_dir).is_ignore())
 }
 
 fn relative_path<'a>(base: &Path, path: &'a Path) -> &'a Path {

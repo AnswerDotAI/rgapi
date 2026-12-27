@@ -41,6 +41,9 @@ def test_fd_paths_preserve_names_and_root_links(tmp_path):
     assert fd(root=file_link, follow_links=True) == [file_link]
     assert fd(root=broken, follow_links=True) == [broken]
     assert broken in fd(root=tmp_path, follow_links=True)
+    assert fd(root=tmp_path, links=False) == [file]
+    assert list(fd_iter(root=tmp_path, links=False)) == [file]
+    assert broken not in fd(root=tmp_path, follow_links=True, links=False)
     assert fd(root=link, min_depth=1) == []
     assert "alias" in str(fd(root=link))
     if os.name != "posix": return
