@@ -1,11 +1,12 @@
 use std::fs;
+#[cfg(unix)] use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use rgapi::{FindOptions, StreamIter, WalkOptions, find};
+use rgapi::{FindOptions, StreamIter, WalkOptions, find, find_paths, is_ignored};
 
 #[test]
 fn cancel_and_join_drains_full_channel_and_waits_for_worker() {
@@ -31,15 +32,10 @@ fn cancel_and_join_drains_full_channel_and_waits_for_worker() {
 
 #[test]
 fn globs_match_names_or_root_relative_components() {
-    let dir = std::env::temp_dir().join(format!("rgapi-glob-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    for rel in ["src/app.py", "src/app.rs", "src/deep/app.py", "other/src/app.py", "src/tests/app.py"] {
-        let full = dir.join(rel);
-        fs::create_dir_all(full.parent().unwrap()).unwrap();
-        fs::write(&full, "").unwrap();
-    }
+    let dir = Tmp::new("glob-test");
+    for rel in ["src/app.py", "src/app.rs", "src/deep/app.py", "other/src/app.py", "src/tests/app.py"] { dir.put(rel, ""); }
     let run = |glob: &str, dirs: bool| {
-        let opts = FindOptions { walk: WalkOptions { roots: vec![dir.clone()], includes: vec![glob.into()], ignore: false, ..Default::default() }, dirs,
+        let opts = FindOptions { walk: WalkOptions { roots: vec![dir.0.clone()], includes: vec![glob.into()], ignore: false, ..Default::default() }, dirs,
             ..Default::default() };
         find(&opts).unwrap()
     };
@@ -51,7 +47,6 @@ fn globs_match_names_or_root_relative_components() {
         assert!(got.contains(&PathBuf::from(yes)), "{glob}: missing {yes} in {got:?}");
         assert!(!got.contains(&PathBuf::from(no)), "{glob}: unexpected {no} in {got:?}");
     }
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -96,19 +91,72 @@ fn collect_timeout_honors_deadline() {
 #[cfg(unix)]
 fn permission_denied_is_distinguished_from_other_errors() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!("rgapi-perm-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(dir.join("locked")).unwrap();
-    fs::set_permissions(dir.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+    let dir = Tmp::new("perm-test");
+    fs::create_dir_all(dir.p("locked")).unwrap();
+    fs::set_permissions(dir.p("locked"), fs::Permissions::from_mode(0o000)).unwrap();
     let opts = |r| FindOptions { walk: WalkOptions { roots: vec![r], ignore: false, ..Default::default() }, ..Default::default() };
-    let walk = fs::read_dir(dir.join("locked")).is_err().then(|| {
-        (rgapi::find_iter(&opts(dir.clone())).map(|it| it.collect::<Vec<_>>()),
-            rgapi::find_iter(&opts(dir.clone())).and_then(|it| it.skip_denied().collect_timeout(Some(5_000))))
+    let walk = fs::read_dir(dir.p("locked")).is_err().then(|| {
+        (rgapi::find_iter(&opts(dir.0.clone())).map(|it| it.collect::<Vec<_>>()),
+            rgapi::find_iter(&opts(dir.0.clone())).and_then(|it| it.skip_denied().collect_timeout(Some(5_000))),
+            rgapi::find_iter(&opts(dir.p("locked/child"))).err())
     });
-    let _ = (fs::set_permissions(dir.join("locked"), fs::Permissions::from_mode(0o755)), fs::remove_dir_all(&dir));
-    if let Some((res, skipped)) = walk {
+    let _ = fs::set_permissions(dir.p("locked"), fs::Permissions::from_mode(0o755));
+    if let Some((res, skipped, root_err)) = walk {
         assert!(res.unwrap().iter().any(|r| matches!(r, Err(e) if e.is_skipped() && e.is_permission_denied())));
         assert!(!skipped.unwrap().1);
+        let root_err = root_err.unwrap();
+        assert!(root_err.is_permission_denied() && root_err.to_string().contains("locked/child"));
     }
-    assert!(!rgapi::find_iter(&opts(dir.join("missing"))).err().unwrap().is_permission_denied());
+    let err = rgapi::find_iter(&opts(dir.p("missing"))).err().unwrap();
+    assert!(!err.is_permission_denied() && err.to_string().contains("missing"));
+}
+
+struct Tmp(PathBuf);
+impl Drop for Tmp { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+impl Tmp {
+    fn new(name: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("rgapi-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        Self(p)
+    }
+    fn p(&self, rel: &str) -> PathBuf { self.0.join(rel) }
+    fn put(&self, rel: &str, text: &str) {
+        let p = self.p(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+}
+
+#[test]
+fn is_ignored_rules_nesting_and_symlinks() {
+    let t = Tmp::new("ignore-test");
+    for d in ["repo/.git", "repo/nested/.git", "repo/dir", "repo/src", "ext/.git", "no_ign"] { fs::create_dir_all(t.p(d)).unwrap(); }
+    for (f, body) in [
+        ("repo/.gitignore", "ignored.rs\n*.toml\nnested/\nlinks/\ndir_link/\ndir/\n"), ("repo/.rgignore", "rg_skip.rs\n"), ("repo/.hidden/lib.rs", ""),
+        ("nogit/.ignore", "ignored_dir/\n"), ("nogit/ignored_dir/.ignore", "*.tmp\n"),
+    ] { t.put(f, body); }
+    for p in ["repo/rg_skip.rs", "repo/src/../a.toml", "repo/dir", "repo/nested", "nogit/ignored_dir/lib.rs"] { assert!(is_ignored(&t.p(p)).unwrap(), "{p}"); }
+    for p in ["repo/.hidden/lib.rs", "repo/nested/a.toml", "nogit/keep/lib.rs"] { assert!(!is_ignored(&t.p(p)).unwrap(), "{p}"); }
+    #[cfg(unix)]
+    {
+        for (a, b) in [("repo", "repo_link"), ("ext", "repo/links"), ("repo/dir", "repo/dir_link"), ("repo/src", "no_ign/link_src")] {
+            symlink(t.p(a), t.p(b)).unwrap();
+        }
+        for p in ["repo_link/ignored.rs", "repo/links/lib.rs"] { assert!(is_ignored(&t.p(p)).unwrap(), "{p}"); }
+        for p in ["repo/dir_link", "no_ign/link_src/ignored.rs"] { assert!(!is_ignored(&t.p(p)).unwrap(), "{p}"); }
+        t.put("no_ign/.gitignore", "*.log\n");
+        assert!(!is_ignored(&t.p("no_ign/link_src/ignored.rs")).unwrap());
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn find_paths_links_and_walk_root_links() {
+    let t = Tmp::new("links-test");
+    t.put("src/lib.rs", "");
+    for (a, b) in [("src/lib.rs", "src/file_link.rs"), ("src/missing.rs", "src/dangling.rs"), ("src", "root_link")] { symlink(t.p(a), t.p(b)).unwrap(); }
+    let opts = |roots| FindOptions { walk: WalkOptions { roots, exts: vec!["rs".into()], ignore: false, ..Default::default() }, links: false,
+        walk_root_links: true, ..Default::default() };
+    assert_eq!(find_paths(&opts(vec![t.p("root_link")])).unwrap(), vec![t.p("root_link/lib.rs")]);
+    assert!(find_paths(&opts(vec![t.p("src/file_link.rs"), t.p("src/dangling.rs")])).unwrap().is_empty());
 }

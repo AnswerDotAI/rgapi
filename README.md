@@ -62,7 +62,7 @@ A list of roots, such as `rg("TODO", ["src", "tests"])`, works with every walk a
 
 Discovery uses the `ignore` crate with ripgrep's default filters. It reads `.gitignore`, `.ignore`, and `.rgignore` files. `.rgignore` takes precedence over `.gitignore`. Pass `ignore=False` to disable all ignore-file filtering, including `.rgignore`.
 
-Hidden files are skipped unless `hidden=True`. Discovery returns symlinks themselves, including explicitly named roots and dangling links. Set `follow_links=True` to traverse their targets. Paths retain the symlink spelling. Use `same_file_system=True` to avoid crossing filesystem boundaries.
+Hidden files are skipped unless `hidden=True`. Discovery returns symlinks themselves by default, including explicitly named roots and dangling links; pass `links=False` to omit symlink entries (including dangling links under `follow_links=True`, while resolved targets are returned as files or directories). Set `follow_links=True` to traverse their targets. Paths retain the symlink spelling. Use `same_file_system=True` to avoid crossing filesystem boundaries. `is_ignored(path)` checks whether an existing or prospective path matches `.gitignore`, `.ignore`, or `.rgignore` rules.
 
 A walk skips each directory or file that it can't read, such as one without read permission, and issues a `RuntimeWarning` that names it. The rest of the walk continues, as ripgrep's does.
 
@@ -137,9 +137,9 @@ Use `.name`, `.suffix`, and `.relative_to(root)` for path components. `.stat()` 
 
 Structured text and notebook search rows retain root-relative string labels in their `path` fields. Content searches still follow explicitly named root links. This differs from discovery's default of returning the link itself.
 
-The Rust `find` and `find_iter` APIs return native `PathBuf` values relative to the root, or to the common ancestor of several roots in `WalkOptions::roots`. For an explicitly named file or unfollowed root link, the result is its basename.
+The Rust `find` and `find_iter` APIs return native `PathBuf` values relative to the root, or to the common ancestor of several roots in `WalkOptions::roots`. For an explicitly named file or unfollowed root link, the result is its basename. `find_paths` returns absolute `PathBuf` values joined to that resolved base in one pass.
 
-Rust callers can set `FindOptions::special_files` to also discover FIFOs, sockets, and device nodes, for example to reject unsupported entries during archiving. This defaults to false; normal discovery returns regular files, directories when requested, and symlinks.
+Rust callers can set `FindOptions::links` (default true) to control whether symlink entries are returned, `FindOptions::walk_root_links` (default false) to walk an explicit root symlink to a directory, and `FindOptions::special_files` (default false) to also discover FIFOs, sockets, and device nodes, for example to reject unsupported entries during archiving.
 
 ### Limits and timeouts
 

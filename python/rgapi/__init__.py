@@ -88,10 +88,10 @@ def _find_walk(root, root_links, **kwargs):
     w = _walk(root, **kwargs)
     return w, _core.walk_base(w, False, root_links)
 
-def _find(root, pattern, files=True, *, dirs, timeout_ms=None, show_target=False, root_links=False, **kwargs):
+def _find(root, pattern, files=True, *, dirs, links=True, timeout_ms=None, show_target=False, root_links=False, **kwargs):
     "Collected `_core.find` results as `PathResults`. `root_links` walks a root link to a directory, as `ls` does."
     w,base = _find_walk(root, root_links, **kwargs)
-    paths, timed_out = _core.find(w, pattern, files, dirs, timeout_ms, root_links)
+    paths, timed_out = _core.find(w, pattern, files, dirs, links, timeout_ms, root_links)
     return _mk_results(PathResults, paths, False, timed_out, root=base, show_target=show_target)
 
 """## Discovering files
@@ -106,6 +106,7 @@ def fd(
     root:str|Path|list=".", # Directory or file to walk, or a list of them (expands `~`)
     files:bool=True, # Include files in results
     dirs:bool=False, # Include directories in results
+    links:bool=True, # Include symbolic links in results
     show_target:bool=False, # Append `-> target` to symlink rows in the display
     timeout_ms:int|None=None, # Cancel the walk after this long and return partial results
     **kwargs
@@ -113,7 +114,7 @@ def fd(
     """Find absolute Paths with fd-style filters and gitignore support.
 
     Filename/path regexes support backreferences and lookaround, matching the full name/path. Regex errors raise `ValueError`."""
-    return _find(root, pattern, files, dirs=dirs, timeout_ms=timeout_ms, show_target=show_target, **kwargs)
+    return _find(root, pattern, files, dirs=dirs, links=links, timeout_ms=timeout_ms, show_target=show_target, **kwargs)
 @delegates(fd)
 def ls(
     root:str|Path|list=".", # Directory or file to list, or a list of them (expands `~`)
@@ -136,11 +137,19 @@ def fd_iter(
     root:str|Path|list=".", # Directory or file to walk, or a list of them (expands `~`)
     files:bool=True, # Include files in results
     dirs:bool=False, # Include directories in results
+    links:bool=True, # Include symbolic links in results
     **kwargs
 ):
     "Walk lazily, yielding absolute Paths; early exit stops the walk."
     w,base = _find_walk(root, False, **kwargs)
-    return (base/p for p in _core.find_iter(w, pattern, files, dirs))
+    return (base/p for p in _core.find_iter(w, pattern, files, dirs, links))
+
+
+def is_ignored(
+    path:str|Path # Existing or prospective path to check (expands `~`)
+) -> bool:
+    "Whether `path` is ignored by `.gitignore`, `.ignore`, or `.rgignore` rules."
+    return _core.is_ignored(_fs_path(path))
 
 
 
@@ -191,12 +200,9 @@ def _mk_results(cls, items, capped, timed_out, **kwargs):
 
 class _Selection:
     def __init__(self, walk, paths, count, max_results, timeout_ms, summary=False):
-        assert count in (False, True, "file"), "count is True, False or 'file'"
-        assert not (paths and count), "paths and count are mutually exclusive"
-        assert not (count and max_results is not None), "count and max_results are mutually exclusive"
-        assert not (count and timeout_ms is not None), "count and timeout_ms are mutually exclusive"
-        assert not (summary and count), "summary and count are mutually exclusive"
-        assert not (summary and paths), "summary and paths are mutually exclusive"
+        if count not in (False, True, "file"): raise AssertionError("count is True, False or 'file'")
+        if sum(map(bool, (paths, count, summary))) > 1: raise AssertionError("paths, count and summary are mutually exclusive")
+        if count and (max_results is not None or timeout_ms is not None): raise AssertionError("count and limits (max_results, timeout_ms) are mutually exclusive")
         self.walk,self.count,self.limit = walk,count,max_results
         self.base = _core.walk_base(walk, True, False) if paths else None
 
@@ -346,13 +352,14 @@ async def fda(
     root:str|Path|list=".", # Directory or file to walk, or a list of them (expands `~`)
     files:bool=True, # Include files in results
     dirs:bool=False, # Include directories in results
+    links:bool=True, # Include symbolic links in results
     show_target:bool=False, # Append `-> target` to symlink rows in the display
     timeout_ms:int|None=None, # Cancel the walk after this long and return partial results
     **kwargs
 ) -> PathResults:
     "Async `fd`: find paths on Rust threads without blocking the event loop."
     w,base = _find_walk(root, False, **kwargs)
-    paths, timed_out = await _acall(_core.find, w, pattern, files, dirs, timeout_ms)
+    paths, timed_out = await _acall(_core.find, w, pattern, files, dirs, links, timeout_ms)
     return _mk_results(PathResults, paths, False, timed_out, root=base, show_target=show_target)
 
 
@@ -362,12 +369,13 @@ async def fda_iter(
     root:str|Path|list=".", # Directory or file to walk, or a list of them (expands `~`)
     files:bool=True, # Include files in results
     dirs:bool=False, # Include directories in results
+    links:bool=True, # Include symbolic links in results
     batch_max:int=512, # Largest batch of paths delivered to the event loop at once
     **kwargs
 ):
     "Async `fd_iter`: yield absolute Paths; early exit stops the walk."
     w,base = _find_walk(root, False, **kwargs)
-    async with aclosing(_batches(_core.find, batch_max, w, pattern, files, dirs)) as batches:
+    async with aclosing(_batches(_core.find, batch_max, w, pattern, files, dirs, links)) as batches:
         async for paths,_ in batches:
             for p in paths: yield base/p
 
@@ -451,4 +459,4 @@ Re-exported from `rgapi.nb` for convenience (`nbrg`, `nbrg_iter`, `nbrga`, `nbrg
 
 from .nb import *
 
-__all__ = ["fd", "ls", "fd_iter", "rg", "rg_iter", "compile", "search_text", "rgstr", "search_path", "fda", "fda_iter", "rga", "rga_iter", "PathResults", "SearchResults", "SearchLine", "RgIter", "Regex", "nbrg", "nbrg_iter", "nbrga", "nbrga_iter"]
+__all__ = ["fd", "ls", "fd_iter", "is_ignored", "rg", "rg_iter", "compile", "search_text", "rgstr", "search_path", "fda", "fda_iter", "rga", "rga_iter", "PathResults", "SearchResults", "SearchLine", "RgIter", "Regex", "nbrg", "nbrg_iter", "nbrga", "nbrga_iter"]

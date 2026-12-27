@@ -13,7 +13,7 @@ use pyo3::types::{PyAny, PyDict};
 
 use rgapi::{
     FindOptions, NbCell, NbOptions, RgApiError, RgOptions, SearchBlock, SearchLine, StreamIter, WalkOptions as WalkOptionsCore, block_iter as block_iter_core,
-    compile_regex, find_iter as find_iter_core, find_iter_with, nb_iter as nb_iter_core, nb_search_file, resolve_roots, rg_iter as rg_iter_core,
+    compile_regex, find_iter as find_iter_core, is_ignored as is_ignored_core, nb_iter as nb_iter_core, nb_search_file, resolve_roots, rg_iter as rg_iter_core,
     search_path as search_path_core, search_text as search_text_core, spans_for,
 };
 use std::path::Path;
@@ -230,12 +230,15 @@ fn walk_base_py(walk: WalkOptions, canonical: bool, walk_root_links: bool) -> Py
     resolve_roots(&walk.0, canonical, walk_root_links).map(|(_, base)| base).map_err(value_error)
 }
 
-#[pyfunction(name = "find", signature = (walk, pattern, files, dirs, timeout_ms=None, walk_root_links=false, callback=None))]
+#[pyfunction(name = "is_ignored")]
+fn is_ignored_py(path: PathBuf) -> PyResult<bool> { is_ignored_core(&path).map_err(value_error) }
+
+#[pyfunction(name = "find", signature = (walk, pattern, files, dirs, links=true, timeout_ms=None, walk_root_links=false, callback=None))]
 fn find_py<'py>(
-    py: Python<'py>, walk: WalkOptions, pattern: Option<String>, files: bool, dirs: bool, timeout_ms: Option<u64>, walk_root_links: bool,
+    py: Python<'py>, walk: WalkOptions, pattern: Option<String>, files: bool, dirs: bool, links: bool, timeout_ms: Option<u64>, walk_root_links: bool,
     callback: Option<Callback>) -> PyResult<Bound<'py, PyAny>> {
-    let opts = FindOptions { walk: walk.0, pattern, files, dirs, ..FindOptions::default() };
-    deliver(py, find_iter_with(&opts, walk_root_links), |path| path, timeout_ms, callback)
+    let opts = FindOptions { walk: walk.0, pattern, files, dirs, links, walk_root_links, ..FindOptions::default() };
+    deliver(py, find_iter_core(&opts), |path| path, timeout_ms, callback)
 }
 #[pyfunction(name = "search_text")]
 fn search_text_py(matcher: PyRef<'_, RegexPy>, text: &str, path: &str, before_context: usize, after_context: usize) -> PyResult<Vec<SearchLinePy>> {
@@ -274,9 +277,9 @@ fn rg_iter_py(
     Ok(RowIter::new(rg_iter_core(&opts).map_err(value_error)?, move |line| search_line_py(line, lnhash)))
 }
 
-#[pyfunction(name = "find_iter")]
-fn find_iter_py(walk: WalkOptions, pattern: Option<String>, files: bool, dirs: bool) -> PyResult<RowIter> {
-    let opts = FindOptions { walk: walk.0, pattern, files, dirs, ..FindOptions::default() };
+#[pyfunction(name = "find_iter", signature = (walk, pattern, files, dirs, links=true))]
+fn find_iter_py(walk: WalkOptions, pattern: Option<String>, files: bool, dirs: bool, links: bool) -> PyResult<RowIter> {
+    let opts = FindOptions { walk: walk.0, pattern, files, dirs, links, ..FindOptions::default() };
     Ok(RowIter::new(find_iter_core(&opts).map_err(value_error)?, |path| path))
 }
 
@@ -335,8 +338,8 @@ fn search_line_py(line: SearchLine, display_lnhash: bool) -> SearchLinePy { Sear
 mod _core {
     #[pymodule_export]
     use super::{
-        AsyncHandlePy, RegexPy, RowIter, SearchLinePy, block_search_py, compile_py, find_iter_py, find_py, nb_iter_py, nb_search_file_py, nb_search_py,
-        rg_iter_py, rg_py, search_path_py, search_text_py, walk_base_py,
+        AsyncHandlePy, RegexPy, RowIter, SearchLinePy, block_search_py, compile_py, find_iter_py, find_py, is_ignored_py, nb_iter_py, nb_search_file_py,
+        nb_search_py, rg_iter_py, rg_py, search_path_py, search_text_py, walk_base_py,
     };
     #[pymodule_export] const MAXLEN: usize = super::MAXLEN;
 }
