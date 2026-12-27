@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -76,42 +75,42 @@ fn find_stream(opts: &FindOptions) -> Result<(PathBuf, FindIter), RgApiError> {
         }
     }
     let opts = opts.clone();
-    let iter = spawn_walk(roots, base.clone(), walk, filters, ready, move || {
+    let mut iter = spawn_walk(roots, base.clone(), walk, filters, move || {
         let (pattern, opts) = (pattern.clone(), opts.clone());
         move |dent, base, filters, _| find_entry(dent, base, filters, pattern.as_ref(), &opts)
     });
+    iter.ready = ready.into_iter();
     Ok((base, iter))
 }
 
-pub struct StreamIter<T> { rx: mpsc::Receiver<Result<T, RgApiError>>, cancel: Arc<AtomicBool>, worker: Option<JoinHandle<()>>, skip_denied: bool }
+pub struct StreamIter<T> {
+    ready: std::vec::IntoIter<T>, rx: Option<mpsc::Receiver<Result<T, RgApiError>>>, cancel: Arc<AtomicBool>, skip_denied: bool, skip_skipped: bool
+}
 
 impl<T> StreamIter<T> {
-    pub fn new(rx: mpsc::Receiver<Result<T, RgApiError>>, cancel: Arc<AtomicBool>, worker: Option<JoinHandle<()>>) -> Self {
-        Self { rx, cancel, worker, skip_denied: false }
+    fn new(rx: Option<mpsc::Receiver<Result<T, RgApiError>>>, cancel: Arc<AtomicBool>) -> Self {
+        Self { ready: Vec::new().into_iter(), rx, cancel, skip_denied: false, skip_skipped: false }
     }
 
     /// Ignore `PermissionDenied` walk and read errors yielded by this iterator.
     pub fn skip_denied(mut self) -> Self { self.skip_denied = true; self }
 
+    /// Ignore all skipped walk, read, and parse errors (`RgApiError::is_skipped`) yielded by this iterator.
+    pub fn skip_skipped(mut self) -> Self { self.skip_skipped = true; self }
+
     pub fn cancel(&self) { self.cancel.store(true, Ordering::Relaxed); }
 
     pub fn cancel_flag(&self) -> Arc<AtomicBool> { self.cancel.clone() }
-
-    /// Cancel and wait for the walk's workers to finish. Drain queued sends before joining so a full result channel cannot deadlock shutdown. Unlike Drop, this guarantees no background walk remains when it returns. Filesystem calls already in progress must return first; run this off an async executor.
-    pub fn cancel_and_join(mut self) -> Result<(), RgApiError> {
-        self.cancel();
-        while self.rx.recv().is_ok() {}
-        if let Some(worker) = self.worker.take() { worker.join().map_err(|_| RgApiError::new("search worker panicked"))?; }
-        Ok(())
-    }
 
     /// Wait up to `wait` for an item, and give `None` if none came. `Timeout` means that `deadline` has passed, and `Disconnected` that the stream has ended.
     pub fn poll(&mut self, wait: Duration, deadline: Option<Instant>) -> Result<Option<Result<T, RgApiError>>, RecvTimeoutError> {
         let left = deadline.map_or(Duration::MAX, |d| d.saturating_duration_since(Instant::now()));
         if left.is_zero() { return Err(RecvTimeoutError::Timeout); }
-        match self.rx.recv_timeout(wait.min(left)) {
-            Ok(Err(err)) if self.skip_denied && err.is_permission_denied() => Ok(None), Ok(item) => Ok(Some(item)), Err(RecvTimeoutError::Timeout) => Ok(None),
-            Err(end) => Err(end)
+        if let Some(item) = self.ready.next() { return Ok(Some(Ok(item))); }
+        let Some(rx) = &self.rx else { return Err(RecvTimeoutError::Disconnected); };
+        match rx.recv_timeout(wait.min(left)) {
+            Ok(Err(err)) if (self.skip_skipped && err.is_skipped()) || (self.skip_denied && err.is_permission_denied()) => Ok(None), Ok(item) => Ok(Some(item)),
+            Err(RecvTimeoutError::Timeout) => Ok(None), Err(end) => Err(end)
         }
     }
 
@@ -139,7 +138,7 @@ pub(crate) fn content_iter<T, S>(walk: &WalkOptions, mut make_scan: impl FnMut()
     let (roots, base) = resolve_roots(walk, true, false)?;
     let filters = Arc::new(PathFilters::new(walk)?);
     let max_depth = walk.max_depth;
-    Ok(spawn_walk(roots, base, walk, filters, Vec::new(), move || {
+    Ok(spawn_walk(roots, base, walk, filters, move || {
         let mut scan = make_scan();
         move |entry, base, filters, cancel| {
             let dent = match entry { Ok(dent) => dent, Err(err) => return entry_err(err, max_depth).map_or(Ok(Vec::new()), Err) };
@@ -152,24 +151,22 @@ pub(crate) fn content_iter<T, S>(walk: &WalkOptions, mut make_scan: impl FnMut()
     }))
 }
 
-fn spawn_walk<T, I, F, M>(roots: Vec<PathBuf>, base: PathBuf, walk: &WalkOptions, filters: Arc<PathFilters>, ready: Vec<T>, mut make_entry: M) -> StreamIter<T>
-where T: Send + 'static, I: IntoIterator<Item = T>, F: FnMut(Result<DirEntry, ignore::Error>, &Path, &PathFilters, &AtomicBool) -> Result<I, RgApiError> + Send,
+fn spawn_walk<T, I, F, M>(roots: Vec<PathBuf>, base: PathBuf, walk: &WalkOptions, filters: Arc<PathFilters>, mut make_entry: M) -> StreamIter<T> where
+    T: Send + 'static, I: IntoIterator<Item = T>, F: FnMut(Result<DirEntry, ignore::Error>, &Path, &PathFilters, &AtomicBool) -> Result<I, RgApiError> + Send,
     M: FnMut() -> F + Send + 'static {
     let cancel = Arc::new(AtomicBool::new(false));
+    if roots.is_empty() { return StreamIter::new(None, cancel); }
     let (tx, rx) = mpsc::sync_channel(8192);
-    if roots.is_empty() {
-        let worker = thread::spawn(move || { for item in ready { if tx.send(Ok(item)).is_err() { return; } } });
-        return StreamIter::new(rx, cancel, Some(worker));
-    }
     let worker_cancel = cancel.clone();
     let quit = Arc::new(AtomicBool::new(false));
     let mut walker = WalkBuilder::from_iter(&roots);
     walker.standard_filters(walk.ignore).hidden(!walk.hidden).require_git(false).max_depth(walk.max_depth).min_depth(walk.min_depth)
         .max_filesize(walk.max_filesize).follow_links(walk.follow_links).same_file_system(walk.same_file_system);
     if walk.ignore { walker.add_custom_ignore_filename(".rgignore"); }
-    let (dir_tx, dir_base, dir_filters, dir_quit) = (tx.clone(), base.clone(), filters.clone(), quit.clone());
+    let (dir_tx, dir_base, dir_filters, dir_cancel, dir_quit) = (tx.clone(), base.clone(), filters.clone(), cancel.clone(), quit.clone());
+    let min_depth = walk.min_depth.unwrap_or(0).min(walk.max_depth.unwrap_or(usize::MAX));
     walker.filter_entry(move |entry| {
-        if dir_quit.load(Ordering::Relaxed) { return false; }
+        if dir_cancel.load(Ordering::Relaxed) || dir_quit.load(Ordering::Relaxed) { return entry.depth() >= min_depth; }
         dir_filters.entry_allowed(&dir_base, entry).unwrap_or_else(|err| {
             let fatal = !err.is_skipped();
             let _ = dir_tx.send(Err(err));
@@ -177,8 +174,7 @@ where T: Send + 'static, I: IntoIterator<Item = T>, F: FnMut(Result<DirEntry, ig
             false
         })
     });
-    let worker = thread::spawn(move || {
-        for item in ready { if tx.send(Ok(item)).is_err() { return; } }
+    thread::spawn(move || {
         // Nested roots reach some paths twice.
         let seen = roots.iter().any(|a| roots.iter().any(|b| a != b && a.starts_with(b))).then(|| Mutex::new(HashSet::new()));
         let (tx, base, filters, cancel, quit, seen) = (&tx, &base, &filters, &*worker_cancel, &*quit, &seen);
@@ -197,7 +193,7 @@ where T: Send + 'static, I: IntoIterator<Item = T>, F: FnMut(Result<DirEntry, ig
             })
         });
     });
-    StreamIter::new(rx, cancel, Some(worker))
+    StreamIter::new(Some(rx), cancel)
 }
 
 fn find_entry(
@@ -364,17 +360,14 @@ impl PathFilters {
     }
 }
 
-pub(crate) fn build_globs(globs: &[String]) -> Result<Option<GlobSet>, RgApiError> {
+fn build_globs(globs: &[String]) -> Result<Option<GlobSet>, RgApiError> {
     if globs.is_empty() { return Ok(None); }
     let mut builder = GlobSetBuilder::new();
-    for glob in globs { add_glob(&mut builder, glob)?; }
+    for glob in globs {
+        let pattern = if glob.contains('/') { glob.to_owned() } else { format!("**/{glob}") };
+        builder.add(GlobBuilder::new(&pattern).literal_separator(true).build().map_err(|e| RgApiError::new(e.to_string()))?);
+    }
     Ok(Some(builder.build().map_err(|e| RgApiError::new(e.to_string()))?))
-}
-
-fn add_glob(builder: &mut GlobSetBuilder, glob: &str) -> Result<(), RgApiError> {
-    let pattern = if glob.contains('/') { glob.to_owned() } else { format!("**/{glob}") };
-    builder.add(GlobBuilder::new(&pattern).literal_separator(true).build().map_err(|e| RgApiError::new(e.to_string()))?);
-    Ok(())
 }
 
 fn build_path_re(pattern: Option<&str>) -> Result<Option<RegexMatcher>, RgApiError> { pattern.map(|pattern| RegexMatcher::path(pattern, false)).transpose() }

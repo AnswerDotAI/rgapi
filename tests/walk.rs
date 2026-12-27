@@ -1,34 +1,8 @@
 use std::fs;
 #[cfg(unix)] use std::os::unix::fs::symlink;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
-use std::thread;
-use std::time::Duration;
 
-use rgapi::{FindOptions, StreamIter, WalkOptions, find, find_paths, is_ignored};
-
-#[test]
-fn cancel_and_join_drains_full_channel_and_waits_for_worker() {
-    let (tx, rx) = mpsc::sync_channel(1);
-    let (started, ready) = mpsc::channel();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let worker_cancel = cancel.clone();
-    let done = Arc::new(AtomicBool::new(false));
-    let worker_done = done.clone();
-    let worker = thread::spawn(move || {
-        tx.send(Ok(1)).unwrap();
-        started.send(()).unwrap();
-        // This blocks while the channel is full; close must drain, not just join.
-        tx.send(Ok(2)).unwrap();
-        assert!(worker_cancel.load(Ordering::Acquire));
-        worker_done.store(true, Ordering::Release);
-    });
-    ready.recv().unwrap();
-    StreamIter::new(rx, cancel.clone(), Some(worker)).cancel_and_join().unwrap();
-    assert!(cancel.load(Ordering::Acquire));
-    assert!(done.load(Ordering::Acquire));
-}
+use rgapi::{FindOptions, WalkOptions, find, find_paths, is_ignored};
 
 #[test]
 fn globs_match_names_or_root_relative_components() {
@@ -59,32 +33,16 @@ fn flat_paths_obey_pruning_even_without_a_walk() {
     assert!(filters.match_path("pkg/src/build/app.py".as_ref()).unwrap());
 }
 
-fn iter_of(items: Vec<u32>, delay_ms: u64) -> StreamIter<u32> {
-    let (tx, rx) = mpsc::channel();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let worker = thread::spawn(move || {
-        for i in items { thread::sleep(Duration::from_millis(delay_ms)); if tx.send(Ok(i)).is_err() { return; } }
-    });
-    StreamIter::new(rx, cancel, Some(worker))
-}
-
 #[test]
 fn collect_timeout_honors_deadline() {
-    let (got, timed_out) = iter_of(vec![1, 2, 3], 0).collect_timeout(None).unwrap();
-    assert_eq!(got, vec![1, 2, 3]);
+    let dir = Tmp::new("timeout-test");
+    dir.put("a.txt", "hi");
+    let opts = FindOptions { walk: WalkOptions { roots: vec![dir.0.clone()], ignore: false, ..Default::default() }, ..Default::default() };
+    let (got, timed_out) = rgapi::find_iter(&opts).unwrap().collect_timeout(None).unwrap();
+    assert_eq!(got, vec![PathBuf::from("a.txt")]);
     assert!(!timed_out);
-
-    let (got, timed_out) = iter_of(vec![1, 2, 3], 0).collect_timeout(Some(60_000)).unwrap();
-    assert_eq!(got, vec![1, 2, 3]);
-    assert!(!timed_out);
-
-    let (got, timed_out) = iter_of(vec![1, 2, 3], 50).collect_timeout(Some(0)).unwrap();
-    assert!(got.is_empty());
-    assert!(timed_out);
-
-    let (got, timed_out) = iter_of(vec![1, 2, 3], 200).collect_timeout(Some(20)).unwrap();
-    assert!(got.is_empty());
-    assert!(timed_out);
+    let (got, timed_out) = rgapi::find_iter(&opts).unwrap().collect_timeout(Some(0)).unwrap();
+    assert!(got.is_empty() && timed_out);
 }
 
 #[test]
@@ -159,4 +117,17 @@ fn find_paths_links_and_walk_root_links() {
         walk_root_links: true, ..Default::default() };
     assert_eq!(find_paths(&opts(vec![t.p("root_link")])).unwrap(), vec![t.p("root_link/lib.rs")]);
     assert!(find_paths(&opts(vec![t.p("src/file_link.rs"), t.p("src/dangling.rs")])).unwrap().is_empty());
+}
+
+#[test]
+fn skip_skipped_ignores_non_permission_skipped_errors() {
+    let t = Tmp::new("skip-skipped-test");
+    t.put("bad.ipynb", "{not json");
+    t.put("good.ipynb", r#"{"cells":[{"id":"c1","source":"hit"}]}"#);
+    let opts =
+        rgapi::NbOptions { walk: WalkOptions { roots: vec![t.0.clone()], ignore: false, ..Default::default() }, pattern: "hit".into(), ..Default::default() };
+    let err = rgapi::nb_iter(&opts).unwrap().skip_denied().collect_timeout(None).err().unwrap();
+    assert!(err.is_skipped() && !err.is_permission_denied());
+    let (cells, timed_out) = rgapi::nb_iter(&opts).unwrap().skip_skipped().collect_timeout(None).unwrap();
+    assert!(!timed_out && cells.len() == 1 && cells[0].path == "good.ipynb");
 }

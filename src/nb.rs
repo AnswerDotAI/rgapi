@@ -4,14 +4,12 @@ use std::fs;
 use std::path::Path;
 use std::sync::LazyLock;
 
-use crate::RegexMatcher;
 use fancy_regex::Regex;
 use serde::Deserialize;
 
-use crate::search::{SearchLine, search_text_with, text_searcher, with_context};
+use crate::search::{SearchLine, TextSearcher, with_context};
 use crate::walk::{StreamIter, WalkOptions, content_iter};
 use crate::{RgApiError, compile_regex};
-use grep_searcher::Searcher;
 
 static HEADING_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^#{1,6} \w").unwrap());
 
@@ -178,12 +176,10 @@ fn notebook(path: &Path, replies: bool) -> Result<ParsedNb, RgApiError> {
     parse(&bytes, replies).map_err(|err| RgApiError::skipped(format!("{}: {err}", path.display()), false))
 }
 
-fn process_file(
-    searcher: &mut Searcher, disp: String, mut nb: ParsedNb, matcher: &RegexMatcher, cell_context: usize, max_count: Option<usize>
-) -> Result<Vec<NbCell>, RgApiError> {
+fn process_file(searcher: &mut TextSearcher, disp: String, mut nb: ParsedNb, cell_context: usize, max_count: Option<usize>) -> Result<Vec<NbCell>, RgApiError> {
     let (mut hits, mut matched) = (Vec::with_capacity(nb.cells.len()), 0usize);
     for cell in &nb.cells {
-        let h = search_text_with(searcher, disp.clone(), &cell.source, matcher)?;
+        let h = searcher.search(&disp, &cell.source)?;
         if !h.is_empty() { matched += 1; }
         hits.push(h);
         if max_count.is_some_and(|n| matched >= n) {
@@ -201,21 +197,20 @@ fn process_file(
 pub fn nb_search_file(
     path: &Path, display_path: String, pattern: &str, case_sensitive: Option<bool>, smart_case: bool, cell_context: usize, multiline: bool
 ) -> Result<Vec<NbCell>, RgApiError> {
-    let matcher = compile_regex(pattern, case_sensitive, smart_case, multiline)?;
-    let mut searcher = text_searcher(0, 0, multiline);
-    process_file(&mut searcher, display_path, notebook(path, true)?, &matcher, cell_context, None)
+    let mut searcher = TextSearcher::new(compile_regex(pattern, case_sensitive, smart_case, multiline)?);
+    process_file(&mut searcher, display_path, notebook(path, true)?, cell_context, None)
 }
 
 pub type NbIter = StreamIter<NbCell>;
 
 pub fn nb_iter(opts: &NbOptions) -> Result<NbIter, RgApiError> {
     let matcher = compile_regex(&opts.pattern, opts.case_sensitive, opts.smart_case, opts.multiline)?;
-    let (cell_context, multiline, max_count) = (opts.cell_context, opts.multiline, opts.max_count);
+    let (cell_context, max_count) = (opts.cell_context, opts.max_count);
     content_iter(&opts.walk, move || {
-        let (matcher, mut searcher) = (matcher.clone(), text_searcher(0, 0, multiline));
+        let mut searcher = TextSearcher::new(matcher.clone());
         move |path, rel, _| {
             if max_count == Some(0) { return Ok(Vec::new()); }
-            process_file(&mut searcher, rel, notebook(path, true)?, &matcher, cell_context, max_count)
+            process_file(&mut searcher, rel, notebook(path, true)?, cell_context, max_count)
         }
     })
 }

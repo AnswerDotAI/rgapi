@@ -59,8 +59,12 @@ fn file_searcher(before_context: usize, after_context: usize, max_count: Option<
     searcher(before_context, after_context).max_matches(max_count.map(|n| n as u64)).binary_detection(BinaryDetection::quit(0)).build()
 }
 
-pub(crate) fn text_searcher(before_context: usize, after_context: usize, multiline: bool) -> Searcher {
-    searcher(before_context, after_context).multi_line(multiline).build()
+pub(crate) struct TextSearcher { searcher: Searcher, matcher: RegexMatcher }
+impl TextSearcher {
+    pub(crate) fn new(matcher: RegexMatcher) -> Self { Self { searcher: searcher(0, 0).multi_line(matcher.line_terminator().is_none()).build(), matcher } }
+    pub(crate) fn search(&mut self, display_path: &str, text: &str) -> Result<Vec<SearchLine>, RgApiError> {
+        search_slice(&mut self.searcher, display_path, text, &self.matcher)
+    }
 }
 
 pub fn search_path(
@@ -72,14 +76,14 @@ pub fn search_path(
 fn search_path_with(
     searcher: &mut Searcher, path: &Path, display_path: String, matcher: &RegexMatcher, cancel: Option<&AtomicBool>) -> Result<Vec<SearchLine>, RgApiError> {
     let mut out = Vec::new();
-    let sink = CollectSink { path: display_path, matcher, lines: &mut out, cancel };
+    let sink = CollectSink { path: &display_path, matcher, lines: &mut out, cancel };
     let file = std::fs::File::open(path).map_err(|err| RgApiError::unreadable(path, &err))?;
     match searcher.search_file(matcher, &file, sink) {
         Ok(()) => Ok(out), Err(SearchError::InvalidUtf8) => Ok(Vec::new()), Err(err) => Err(RgApiError::new(err.to_string()))
     }
 }
 
-pub(crate) fn search_text_with(searcher: &mut Searcher, display_path: String, text: &str, matcher: &RegexMatcher) -> Result<Vec<SearchLine>, RgApiError> {
+fn search_slice(searcher: &mut Searcher, display_path: &str, text: &str, matcher: &RegexMatcher) -> Result<Vec<SearchLine>, RgApiError> {
     let mut out = Vec::new();
     let sink = CollectSink { path: display_path, matcher, lines: &mut out, cancel: None };
     searcher.search_slice(matcher, text.as_bytes(), sink).map_err(|e| RgApiError::new(e.to_string()))?;
@@ -90,8 +94,8 @@ pub(crate) fn search_text_with(searcher: &mut Searcher, display_path: String, te
 pub fn search_text(
     display_path: String, text: &str, matcher: impl Borrow<RegexMatcher>, before_context: usize, after_context: usize, multiline: bool
 ) -> Result<Vec<SearchLine>, RgApiError> {
-    let mut s = text_searcher(before_context, after_context, multiline);
-    search_text_with(&mut s, display_path, text, matcher.borrow())
+    let mut s = searcher(before_context, after_context).multi_line(multiline).build();
+    search_slice(&mut s, &display_path, text, matcher.borrow())
 }
 
 /// Pair each item that has hits, or lies within `before` or `after` items of one that does, with its index, kind and hits.
@@ -111,7 +115,7 @@ pub(crate) fn with_context<T>(
         .map(|((i, (item, hits)), _)| (i, item, if hits.is_empty() { "context" } else { "match" }, hits))
 }
 
-struct CollectSink<'a> { path: String, matcher: &'a RegexMatcher, lines: &'a mut Vec<SearchLine>, cancel: Option<&'a AtomicBool> }
+struct CollectSink<'a> { path: &'a str, matcher: &'a RegexMatcher, lines: &'a mut Vec<SearchLine>, cancel: Option<&'a AtomicBool> }
 impl CollectSink<'_> { fn cancelled(&self) -> bool { self.cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) } }
 
 impl Sink for CollectSink<'_> {
@@ -124,7 +128,7 @@ impl Sink for CollectSink<'_> {
         let line_number = mat.line_number().unwrap_or(0);
         let text = if self.matcher.line_terminator().is_some() { line } else { raw };
         let spans = spans_for(self.matcher, text).map_err(|e| SearchError::Message(e.to_string()))?;
-        self.lines.push(SearchLine { kind: SearchKind::Match, path: self.path.clone(), line_number, lnhash: format_lnhash(line_number, line),
+        self.lines.push(SearchLine { kind: SearchKind::Match, path: self.path.to_owned(), line_number, lnhash: format_lnhash(line_number, line),
             line: line.to_string(), matches: spans });
         Ok(!self.cancelled())
     }
@@ -136,7 +140,7 @@ impl Sink for CollectSink<'_> {
         };
         let line = bytes_to_line(ctx.bytes())?;
         let line_number = ctx.line_number().unwrap_or(0);
-        self.lines.push(SearchLine { kind, path: self.path.clone(), line_number, lnhash: format_lnhash(line_number, &line), line, matches: Vec::new() });
+        self.lines.push(SearchLine { kind, path: self.path.to_owned(), line_number, lnhash: format_lnhash(line_number, &line), line, matches: Vec::new() });
         Ok(!self.cancelled())
     }
     fn binary_data(&mut self, _searcher: &Searcher, _binary_byte_offset: u64) -> Result<bool, Self::Error> { self.lines.clear(); Ok(false) }
