@@ -1,9 +1,6 @@
 use std::{fs, str};
 
-use crate::RegexMatcher;
-use grep_searcher::Searcher;
-
-use crate::search::{RgOptions, SearchLine, format_lnhash, search_text_with, text_searcher, with_context};
+use crate::search::{RgOptions, SearchLine, TextSearcher, format_lnhash, with_context};
 use crate::walk::{StreamIter, content_iter};
 use crate::{RgApiError, compile_regex};
 
@@ -26,11 +23,11 @@ fn split_blocks(text: &str) -> Vec<Block<'_>> {
 }
 
 fn process_file(
-    searcher: &mut Searcher, path: String, bytes: &[u8], matcher: &RegexMatcher, before_context: usize, after_context: usize, max_count: Option<usize>
+    searcher: &mut TextSearcher, path: String, bytes: &[u8], before_context: usize, after_context: usize, max_count: Option<usize>
 ) -> Result<Vec<SearchBlock>, RgApiError> {
     if bytes.contains(&0) { return Ok(Vec::new()); }
     let Ok(text) = str::from_utf8(bytes) else { return Ok(Vec::new()) };
-    let hits = search_text_with(searcher, path.clone(), text, matcher)?;
+    let hits = searcher.search(&path, text)?;
     if hits.is_empty() { return Ok(Vec::new()); }
     let blocks = split_blocks(text);
     let mut matched = vec![Vec::new(); blocks.len()];
@@ -50,11 +47,11 @@ pub fn block_iter(opts: &RgOptions) -> Result<BlockIter, RgApiError> {
     let matcher = compile_regex(&opts.pattern, opts.case_sensitive, opts.smart_case, false)?;
     let (before, after, max_count) = (opts.before_context, opts.after_context, opts.max_count);
     content_iter(&opts.walk, move || {
-        let (matcher, mut searcher) = (matcher.clone(), text_searcher(0, 0, false));
+        let mut searcher = TextSearcher::new(matcher.clone());
         move |path, rel, _| {
             if max_count == Some(0) { return Ok(Vec::new()); }
             let bytes = fs::read(path).map_err(|err| RgApiError::unreadable(path, &err))?;
-            process_file(&mut searcher, rel, &bytes, &matcher, before, after, max_count)
+            process_file(&mut searcher, rel, &bytes, before, after, max_count)
         }
     })
 }
