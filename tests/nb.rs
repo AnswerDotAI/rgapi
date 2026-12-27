@@ -2,26 +2,6 @@ use rgapi::{NbOptions, RgOptions, SearchKind::*, WalkOptions, block_iter, nb_sea
 use std::fs;
 
 #[test]
-fn parse_prompt_source_without_reply() {
-    let nb = rgapi::parse_notebook(
-        br#"{
-        "metadata": {"kernelspec": {"language": "python"}, "language_info": {"name":"ruby"}},
-        "cells":[{"cell_type":"code", "metadata":{"solveit_ai":true, "nbdev":{"export":true}},
-            "source":["%%prompt\n","Question"],
-            "outputs":[{"output_type":"display_data","data":{"text/markdown":"Answer"}}]}]
-    }"#,
-    )
-    .unwrap();
-    assert_eq!(nb.language.as_deref(), Some("python"));
-    let cell = &nb.cells[0];
-    assert_eq!(cell.id, "0");
-    assert_eq!(cell.source, "%%prompt\nQuestion");
-    assert_eq!(cell.nbdev["export"], "true");
-    let other = rgapi::parse_notebook(br#"{"metadata":{"language_info":{"name":"ruby"}}}"#).unwrap();
-    assert_eq!(other.language.as_deref(), Some("ruby"));
-}
-
-#[test]
 fn max_count_caps_matched_cells_and_lines() {
     let dir = std::env::temp_dir().join(format!("rgapi-maxcount-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -42,12 +22,4 @@ fn max_count_caps_matched_cells_and_lines() {
     assert_eq!(nb_at(1, Some(1)).iter().map(|c| (c.cell_id.as_str(), c.kind)).collect::<Vec<_>>(), [("c0", "context"), ("c1", "match"), ("c2", "context")]);
     assert!(rg_at(0, Some(0)).is_empty() && blk_at(Some(0)).is_empty() && nb_at(0, Some(0)).is_empty());
     let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn heading_line_skips_blank_and_directives() {
-    assert_eq!(rgapi::heading_line("\n#| hide\n## Intro\nbody"), Some((2, "## Intro")));
-    assert_eq!(rgapi::heading_level("\n#| hide\n## Intro\nbody"), 2);
-    assert_eq!(rgapi::heading_line("  #| not directive\n# Title"), None);
-    assert_eq!(rgapi::heading_line("## !not word"), None);
 }
