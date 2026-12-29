@@ -137,7 +137,7 @@ Use `.name`, `.suffix`, and `.relative_to(root)` for path components. `.stat()` 
 
 Structured text and notebook search rows retain root-relative string labels in their `path` fields. Content searches still follow explicitly named root links. This differs from discovery's default of returning the link itself.
 
-The Rust `find` and `find_iter` APIs return native `PathBuf` values relative to the root, or to the common ancestor of several roots in `WalkOptions::roots`. For an explicitly named file or unfollowed root link, the result is its basename. `find_paths` returns absolute `PathBuf` values joined to that resolved base in one pass.
+The Rust `find` and `find_iter` APIs return native `PathBuf` values relative to the root, or to the common ancestor of several roots in `WalkOptions::roots`. For an explicitly named file or unfollowed root link, the result is its basename. `find_paths` returns absolute `PathBuf` values joined to that resolved base in one pass. `find_entries` streams `FindEntry` values carrying the absolute `path`, base-relative `rel`, and `file_type`, and `RgApiError::path` returns the affected path when known.
 
 Rust callers can set `FindOptions::links` (default true) to control whether symlink entries are returned, `FindOptions::walk_root_links` (default false) to walk an explicit root symlink to a directory, and `FindOptions::special_files` (default false) to also discover FIFOs, sockets, and device nodes, for example to reject unsupported entries during archiving.
 

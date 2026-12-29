@@ -368,6 +368,9 @@ def test_line_local_regexes_and_smart_case():
     for pattern in [r"foo\s+foo", r"foo[^x]+foo", r"(?s:foo.+foo)", r"foo(?=\s+foo)"]: assert rgstr(pattern, "foo\nfoo\n") == []
     assert [r.matches for r in rgstr(r"(?s:foo.*|bar)", "foo\nbar\n")] == [[(0, 3)], [(0, 3)]]
     assert compile(r"\Afoo\z").finditer("foo\nfoo\n") == [(0, 3), (4, 7)]
+    assert compile(r"\Afoo\z").finditer("foo\r\n") == [(0, 3)]
+    for text in ("foo\r\r\n", "foo\r"): assert not compile(r"\Afoo\z").is_match(text) and compile(r"\Afoo\z").finditer(text) == []
+    assert [r.matches for r in rgstr(r"foo\s", "foo\r\r\n")] == [[(0, 4)]] and [r.matches for r in rgstr(r"foo$", "foo\r")] == [[(0, 3)]]
     empty = compile(r"\A\z")
     for text, spans in [("foo\n", []), ("", [(0, 0)]), ("\n", [(0, 0)]), ("foo\n\n", [(4, 4)])]:
         assert empty.finditer(text) == spans

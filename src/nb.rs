@@ -25,7 +25,7 @@ pub struct NbCell {
 
 fn notebook(path: &Path) -> Result<Vec<ParsedCell>, RgApiError> {
     let bytes = fs::read(path).map_err(|err| RgApiError::unreadable(path, &err))?;
-    let mut nb = nbmini::parse_notebook(&bytes).map_err(|err| RgApiError::skipped(format!("{}: {err}", path.display()), false))?;
+    let mut nb = nbmini::parse_notebook(&bytes).map_err(|err| RgApiError::skipped(Some(path.to_path_buf()), format!("{}: {err}", path.display()), false))?;
     for cell in &mut nb.cells {
         if cell.solveit_ai && let Some(reply) = &cell.md_output {
             cell.source.push('\n');

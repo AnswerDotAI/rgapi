@@ -2,7 +2,7 @@ use ast::ClassSetItem;
 use fancy_regex::{Assertion::{EndLine, StartLine}, Expr, Regex, RegexBuilder};
 use grep_matcher::{LineTerminator, Match, Matcher, NoCaptures};
 use regex_syntax::{ast::{self, Ast, Visitor}, hir::{Class, Hir, HirKind, translate::Translator}};
-use std::{fmt::Display, ops::Range};
+use std::fmt::Display;
 
 use crate::RgApiError;
 
@@ -37,15 +37,6 @@ impl RegexMatcher {
             .build().map_err(regex_error)?;
         Ok(Self { regex, line_oriented, whole_buffer: !line_oriented || !analysis.line_local })
     }
-
-    /// The byte range of every match in `text`, searched line by line unless the pattern allows searching it whole.
-    pub(crate) fn find_all(&self, text: &str) -> Result<Vec<Range<usize>>, fancy_regex::Error> {
-        let parts = if self.whole_buffer || text.is_empty() { vec![text] } else { text.lines().map(|line| line.strip_suffix('\r').unwrap_or(line)).collect() };
-        parts.into_iter().flat_map(|part| {
-            let start = part.as_ptr() as usize - text.as_ptr() as usize;
-            self.regex.find_iter(part).map(move |m| m.map(|m| start + m.start()..start + m.end()))
-        }).collect()
-    }
 }
 
 /// Compile a content regex, including backreferences and lookaround. With `multiline=false`, matching is confined to individual lines and literal line endings are rejected. With `multiline=true`, the whole input is searched.
@@ -76,7 +67,7 @@ impl Matcher for RegexMatcher {
             if start > 0 && start == haystack.len() { return Ok(None); }
             let end = haystack[start..].iter().position(|&b| b == b'\n').map_or(haystack.len(), |i| start + i);
             let line = &haystack[start..end];
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let line = if end < haystack.len() { line.strip_suffix(b"\r").unwrap_or(line) } else { line };
             let pos = at.saturating_sub(start);
             if pos <= line.len() && let Some(m) = self.regex.find_from_pos(line, pos)? { return Ok(Some(Match::new(start + m.start(), start + m.end()))); }
             if end == haystack.len() { return Ok(None); }
