@@ -1,5 +1,7 @@
 use mpsc::{RecvTimeoutError, SyncSender};
 use std::collections::HashSet;
+use std::fs::FileType;
+use std::io::ErrorKind;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,39 +50,53 @@ impl Default for FindOptions {
     }
 }
 
+/// One filesystem entry yielded by `find_entries`: absolute `path`, base-relative `rel`, and `file_type`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindEntry { pub path: PathBuf, pub rel: PathBuf, pub file_type: FileType }
+
 pub fn find(opts: &FindOptions) -> Result<Vec<PathBuf>, RgApiError> { find_iter(opts)?.collect() }
 
 /// Like `find`, returning absolute paths joined to the resolved walk base in one pass.
-pub fn find_paths(opts: &FindOptions) -> Result<Vec<PathBuf>, RgApiError> {
-    let (base, iter) = find_stream(opts)?;
-    iter.map(|r| r.map(|p| base.join(p))).collect()
-}
+pub fn find_paths(opts: &FindOptions) -> Result<Vec<PathBuf>, RgApiError> { find_stream(opts, |path, _, _| path.to_path_buf())?.collect() }
 
 pub type FindIter = StreamIter<PathBuf>;
 
-pub fn find_iter(opts: &FindOptions) -> Result<FindIter, RgApiError> { find_stream(opts).map(|(_, it)| it) }
+pub fn find_iter(opts: &FindOptions) -> Result<FindIter, RgApiError> { find_stream(opts, |_, rel, _| rel.to_path_buf()) }
 
-fn find_stream(opts: &FindOptions) -> Result<(PathBuf, FindIter), RgApiError> {
+/// Stream discovered entries with their full path, base-relative path, and [`FileType`].
+pub fn find_entries(opts: &FindOptions) -> Result<StreamIter<FindEntry>, RgApiError> {
+    find_stream(opts, |path, rel, file_type| FindEntry { path: path.to_path_buf(), rel: rel.to_path_buf(), file_type })
+}
+
+fn find_stream<T: Send + 'static>(opts: &FindOptions, map: fn(&Path, &Path, FileType) -> T) -> Result<StreamIter<T>, RgApiError> {
     let walk = &opts.walk;
-    let (roots, base) = resolve_roots(walk, false, opts.walk_root_links)?;
+    let (resolved, base) = resolve_roots(walk, false, opts.walk_root_links)?;
     let filters = Arc::new(PathFilters::new(walk)?);
     let pattern = opts.pattern.as_deref().map(|p| RegexMatcher::path(p, true)).transpose()?;
     // The walker follows every root it is given. A link root returned as itself must not reach it.
-    let (links, roots): (Vec<_>, Vec<_>) = roots.into_iter().partition(|r| r.is_symlink() && !walk.follow_links && !(opts.walk_root_links && r.is_dir()));
-    let mut ready = Vec::new();
+    let (mut links, mut roots) = (Vec::new(), Vec::new());
+    for r in resolved {
+        if !walk.follow_links && let Ok(meta) = r.symlink_metadata() && meta.file_type().is_symlink() && !(opts.walk_root_links && r.is_dir()) {
+            links.push((r, meta.file_type()));
+        } else { roots.push(r); }
+    }
+    let (mut ready, mut seed) = (Vec::new(), Vec::new());
     if opts.links && walk.min_depth.unwrap_or(0) == 0 {
-        for link in links {
+        for (link, ft) in links {
             let rel = relative_path(&base, &link);
-            if find_matches(rel, &filters, pattern.as_ref())? { ready.push(rel.to_path_buf()); }
+            if find_matches(rel, &filters, pattern.as_ref())? {
+                ready.push(map(&link, rel, ft));
+                if roots.iter().any(|r| link.starts_with(r)) { seed.push(link); }
+            }
         }
     }
     let opts = opts.clone();
-    let mut iter = spawn_walk(roots, base.clone(), walk, filters, move || {
+    let mut iter = spawn_walk(roots, seed, base, walk, filters, move || {
         let (pattern, opts) = (pattern.clone(), opts.clone());
-        move |dent, base, filters, _| find_entry(dent, base, filters, pattern.as_ref(), &opts)
+        move |dent, base, filters, _, seen| find_entry(dent, base, filters, pattern.as_ref(), &opts, seen, map)
     });
     iter.ready = ready.into_iter();
-    Ok((base, iter))
+    Ok(iter)
 }
 
 pub struct StreamIter<T> {
@@ -138,9 +154,9 @@ pub(crate) fn content_iter<T, S>(walk: &WalkOptions, mut make_scan: impl FnMut()
     let (roots, base) = resolve_roots(walk, true, false)?;
     let filters = Arc::new(PathFilters::new(walk)?);
     let max_depth = walk.max_depth;
-    Ok(spawn_walk(roots, base, walk, filters, move || {
+    Ok(spawn_walk(roots, Vec::new(), base, walk, filters, move || {
         let mut scan = make_scan();
-        move |entry, base, filters, cancel| {
+        move |entry, base, filters, cancel, _| {
             let dent = match entry { Ok(dent) => dent, Err(err) => return entry_err(err, max_depth).map_or(Ok(Vec::new()), Err) };
             if !dent.file_type().is_some_and(|ft| ft.is_file()) { return Ok(Vec::new()); }
             let path = dent.path();
@@ -151,8 +167,10 @@ pub(crate) fn content_iter<T, S>(walk: &WalkOptions, mut make_scan: impl FnMut()
     }))
 }
 
-fn spawn_walk<T, I, F, M>(roots: Vec<PathBuf>, base: PathBuf, walk: &WalkOptions, filters: Arc<PathFilters>, mut make_entry: M) -> StreamIter<T> where
-    T: Send + 'static, I: IntoIterator<Item = T>, F: FnMut(Result<DirEntry, ignore::Error>, &Path, &PathFilters, &AtomicBool) -> Result<I, RgApiError> + Send,
+fn spawn_walk<T, I, F, M>(
+    roots: Vec<PathBuf>, seed: Vec<PathBuf>, base: PathBuf, walk: &WalkOptions, filters: Arc<PathFilters>, mut make_entry: M) -> StreamIter<T> where
+    T: Send + 'static, I: IntoIterator<Item = T>,
+    F: FnMut(Result<DirEntry, ignore::Error>, &Path, &PathFilters, &AtomicBool, Option<&Mutex<HashSet<PathBuf>>>) -> Result<I, RgApiError> + Send,
     M: FnMut() -> F + Send + 'static {
     let cancel = Arc::new(AtomicBool::new(false));
     if roots.is_empty() { return StreamIter::new(None, cancel); }
@@ -175,8 +193,9 @@ fn spawn_walk<T, I, F, M>(roots: Vec<PathBuf>, base: PathBuf, walk: &WalkOptions
         })
     });
     thread::spawn(move || {
-        // Nested roots reach some paths twice.
-        let seen = roots.iter().any(|a| roots.iter().any(|b| a != b && a.starts_with(b))).then(|| Mutex::new(HashSet::new()));
+        // Nested roots (including pre-emitted symlink roots under a walked root) reach some paths twice.
+        let need_seen = !seed.is_empty() || roots.iter().any(|a| roots.iter().any(|b| a != b && a.starts_with(b)));
+        let seen = need_seen.then(|| Mutex::new(seed.into_iter().collect::<HashSet<_>>()));
         let (tx, base, filters, cancel, quit, seen) = (&tx, &base, &filters, &*worker_cancel, &*quit, &seen);
         walker.build_parallel().run(|| {
             let mut entry = make_entry(); // Each worker builds its own searcher and regex caches.
@@ -186,7 +205,7 @@ fn spawn_walk<T, I, F, M>(roots: Vec<PathBuf>, base: PathBuf, walk: &WalkOptions
                     if d.depth() == 0 && d.file_type().is_some_and(|ft| ft.is_dir()) { return WalkState::Continue; }
                     if let Some(seen) = seen && !seen.lock().unwrap().insert(d.path().to_path_buf()) { return WalkState::Continue; }
                 }
-                match catch_unwind(AssertUnwindSafe(|| entry(dent, base, filters, cancel))) {
+                match catch_unwind(AssertUnwindSafe(|| entry(dent, base, filters, cancel, seen.as_ref()))) {
                     Ok(Ok(rows)) => { for row in rows { if tx.send(Ok(row)).is_err() { return WalkState::Quit; } } WalkState::Continue }
                     Ok(Err(e)) => send_error(tx, e), Err(_) => send_error(tx, RgApiError::new("internal error during search (this is a bug, please report it)"))
                 }
@@ -196,16 +215,17 @@ fn spawn_walk<T, I, F, M>(roots: Vec<PathBuf>, base: PathBuf, walk: &WalkOptions
     StreamIter::new(Some(rx), cancel)
 }
 
-fn find_entry(
-    entry: Result<DirEntry, ignore::Error>, base: &Path, filters: &PathFilters, pattern: Option<&RegexMatcher>, opts: &FindOptions
-) -> Result<Option<PathBuf>, RgApiError> {
+fn find_entry<T>(
+    entry: Result<DirEntry, ignore::Error>, base: &Path, filters: &PathFilters, pattern: Option<&RegexMatcher>, opts: &FindOptions,
+    seen: Option<&Mutex<HashSet<PathBuf>>>, map: fn(&Path, &Path, FileType) -> T) -> Result<Option<T>, RgApiError> {
     let dent = match entry {
         Ok(dent) => dent,
         Err(err) => {
-            if let Some(path) = dangling_link(&err) {
-                if !opts.links { return Ok(None); }
+            if let Some((path, ft)) = dangling_link(&err) {
+                if !opts.links || err.depth().unwrap_or(0) < opts.walk.min_depth.unwrap_or(0) { return Ok(None); }
+                if let Some(seen) = seen && !seen.lock().unwrap().insert(path.to_path_buf()) { return Ok(None); }
                 let rel = relative_path(base, path);
-                return Ok(find_matches(rel, filters, pattern)?.then(|| rel.to_path_buf()));
+                return Ok(find_matches(rel, filters, pattern)?.then(|| map(path, rel, ft)));
             }
             return entry_err(err, opts.walk.max_depth).map_or(Ok(None), Err);
         }
@@ -215,19 +235,27 @@ fn find_entry(
     let wanted = if ft.is_file() { opts.files } else if ft.is_dir() { opts.dirs } else if ft.is_symlink() { opts.links } else { opts.special_files };
     if !wanted { return Ok(None); }
     let rel = relative_path(base, path);
-    Ok(find_matches(rel, filters, pattern)?.then(|| rel.to_path_buf()))
+    Ok(find_matches(rel, filters, pattern)?.then(|| map(path, rel, ft)))
 }
 
-// With `follow_links` the walker reports a dangling link as an error; it is a dangling link when the path is a symlink whose target is missing.
-fn dangling_link(err: &ignore::Error) -> Option<&Path> {
+// With `follow_links` the walker reports a dangling link as a NotFound/NotADirectory I/O error.
+fn dangling_link(err: &ignore::Error) -> Option<(&Path, FileType)> {
+    if !matches!(err.io_error()?.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) { return None; }
+    let path = error_path(err)?;
+    let ft = path.symlink_metadata().ok()?.file_type();
+    ft.is_symlink().then_some((path, ft))
+}
+
+fn error_path(err: &ignore::Error) -> Option<&Path> {
     match err {
-        ignore::Error::WithPath { path, .. } => (path.is_symlink() && !path.exists()).then_some(path.as_path()),
-        ignore::Error::WithDepth { err, .. } => dangling_link(err), _ => None
+        ignore::Error::WithPath { path, .. } => Some(path.as_path()),
+        ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => error_path(err),
+        ignore::Error::Loop { child, .. } => Some(child.as_path()), ignore::Error::Partial(errs) => errs.iter().find_map(error_path), _ => None
     }
 }
 
 fn find_matches(path: &Path, filters: &PathFilters, pattern: Option<&RegexMatcher>) -> Result<bool, RgApiError> {
-    if let Some(pattern) = pattern { if !pattern.is_match_str(&path.file_name().unwrap_or_default().to_string_lossy())? { return Ok(false); } }
+    if let Some(pattern) = pattern && !pattern.is_match_str(&path.file_name().unwrap_or_default().to_string_lossy())? { return Ok(false); }
     filters.path_allowed(path)
 }
 
@@ -245,7 +273,7 @@ fn is_perm_denied(err: &ignore::Error) -> bool {
 fn entry_err(err: ignore::Error, max_depth: Option<usize>) -> Option<RgApiError> {
     let at_cap = max_depth.is_some_and(|m| err.depth().is_some_and(|d| d >= m));
     let denied = is_perm_denied(&err);
-    if at_cap && denied { None } else { Some(RgApiError::skipped(err, denied)) }
+    if at_cap && denied { None } else { Some(RgApiError::skipped(error_path(&err).map(Path::to_path_buf), err, denied)) }
 }
 
 /// Send `err`, then end the walk unless `err` only skipped a path.
@@ -254,15 +282,11 @@ fn send_error<T>(tx: &SyncSender<Result<T, RgApiError>>, err: RgApiError) -> Wal
     if tx.send(Err(err)).is_ok() && skipped { WalkState::Continue } else { WalkState::Quit }
 }
 
-fn normalize_root(path: &Path) -> Result<PathBuf, RgApiError> {
-    if path.exists() { Ok(path.canonicalize()?) } else { Err(RgApiError::new(format!("root does not exist: {}", path.display()))) }
-}
-
 /// Return the distinct roots and their base. Each root is made absolute. With `canonical`, each root is also canonicalized.
 pub fn resolve_roots(walk: &WalkOptions, canonical: bool, walk_root_links: bool) -> Result<(Vec<PathBuf>, PathBuf), RgApiError> {
     let mut roots = Vec::new();
     for root in &walk.roots {
-        let root = if canonical { normalize_root(root)? } else {
+        let root = if canonical { root.canonicalize().map_err(|e| RgApiError::io(root, &e))? } else {
             let r = std::path::absolute(root)?;
             r.symlink_metadata().map_err(|e| RgApiError::io(root, &e))?;
             r

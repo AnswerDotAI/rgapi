@@ -164,6 +164,10 @@ fn bytes_to_line(bytes: &[u8]) -> Result<String, SearchError> {
 
 /// Return byte offsets for every match in `text`.
 pub fn spans_for(matcher: &RegexMatcher, text: &str) -> Result<Vec<MatchSpan>, RgApiError> {
-    let found = matcher.find_all(text).map_err(|e| RgApiError::new(e.to_string()))?;
-    Ok(found.into_iter().map(|m| MatchSpan { start: m.start, end: m.end }).collect())
+    let mut spans = Vec::new();
+    matcher.find_iter(text.as_bytes(), |m| {
+        spans.push(MatchSpan { start: m.start(), end: m.end() });
+        true
+    }).map_err(|e| RgApiError::new(e.to_string()))?;
+    Ok(spans)
 }

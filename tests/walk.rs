@@ -1,8 +1,8 @@
 use std::fs;
 #[cfg(unix)] use std::os::unix::fs::symlink;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use rgapi::{FindOptions, WalkOptions, find, find_paths, is_ignored};
+use rgapi::{FindOptions, WalkOptions, find, find_entries, find_paths, is_ignored};
 
 #[test]
 fn globs_match_names_or_root_relative_components() {
@@ -51,22 +51,25 @@ fn permission_denied_is_distinguished_from_other_errors() {
     use std::os::unix::fs::PermissionsExt;
     let dir = Tmp::new("perm-test");
     fs::create_dir_all(dir.p("locked")).unwrap();
+    symlink(dir.p("locked/child"), dir.p("link_locked")).unwrap();
     fs::set_permissions(dir.p("locked"), fs::Permissions::from_mode(0o000)).unwrap();
-    let opts = |r| FindOptions { walk: WalkOptions { roots: vec![r], ignore: false, ..Default::default() }, ..Default::default() };
+    let opts = |r, follow_links| FindOptions { walk: WalkOptions { roots: vec![r], ignore: false, follow_links, ..Default::default() }, ..Default::default() };
     let walk = fs::read_dir(dir.p("locked")).is_err().then(|| {
-        (rgapi::find_iter(&opts(dir.0.clone())).map(|it| it.collect::<Vec<_>>()),
-            rgapi::find_iter(&opts(dir.0.clone())).and_then(|it| it.skip_denied().collect_timeout(Some(5_000))),
-            rgapi::find_iter(&opts(dir.p("locked/child"))).err())
+        (rgapi::find_iter(&opts(dir.0.clone(), true)).map(|it| it.collect::<Vec<_>>()),
+            rgapi::find_iter(&opts(dir.0.clone(), true)).and_then(|it| it.skip_denied().collect_timeout(Some(5_000))),
+            rgapi::find_iter(&opts(dir.p("locked/child"), false)).err(), rgapi::resolve_roots(&opts(dir.p("locked/child"), false).walk, true, false).err())
     });
     let _ = fs::set_permissions(dir.p("locked"), fs::Permissions::from_mode(0o755));
-    if let Some((res, skipped, root_err)) = walk {
-        assert!(res.unwrap().iter().any(|r| matches!(r, Err(e) if e.is_skipped() && e.is_permission_denied())));
+    if let Some((res, skipped, root_err, canon_err)) = walk {
+        let errs = res.unwrap();
+        for p in ["locked", "link_locked"] {
+            assert!(errs.iter().any(|r| matches!(r, Err(e) if e.is_skipped() && e.is_permission_denied() && e.path() == Some(dir.p(p).as_path()))));
+        }
         assert!(!skipped.unwrap().1);
-        let root_err = root_err.unwrap();
-        assert!(root_err.is_permission_denied() && root_err.to_string().contains("locked/child"));
+        for e in [root_err.unwrap(), canon_err.unwrap()] { assert!(e.is_permission_denied() && e.path() == Some(dir.p("locked/child").as_path())); }
     }
-    let err = rgapi::find_iter(&opts(dir.p("missing"))).err().unwrap();
-    assert!(!err.is_permission_denied() && err.to_string().contains("missing"));
+    let err = rgapi::find_iter(&opts(dir.p("missing"), false)).err().unwrap();
+    assert!(!err.is_permission_denied() && err.path() == Some(dir.p("missing").as_path()));
 }
 
 struct Tmp(PathBuf);
@@ -112,11 +115,27 @@ fn is_ignored_rules_nesting_and_symlinks() {
 fn find_paths_links_and_walk_root_links() {
     let t = Tmp::new("links-test");
     t.put("src/lib.rs", "");
-    for (a, b) in [("src/lib.rs", "src/file_link.rs"), ("src/missing.rs", "src/dangling.rs"), ("src", "root_link")] { symlink(t.p(a), t.p(b)).unwrap(); }
+    t.put(".gitignore", "ign_link\n");
+    for (a, b) in [("src/lib.rs", "src/file_link.rs"), ("src/lib.rs", "ign_link"), ("src/missing.rs", "src/dangling.rs"), ("src", "root_link")] {
+        symlink(t.p(a), t.p(b)).unwrap();
+    }
     let opts = |roots| FindOptions { walk: WalkOptions { roots, exts: vec!["rs".into()], ignore: false, ..Default::default() }, links: false,
         walk_root_links: true, ..Default::default() };
     assert_eq!(find_paths(&opts(vec![t.p("root_link")])).unwrap(), vec![t.p("root_link/lib.rs")]);
     assert!(find_paths(&opts(vec![t.p("src/file_link.rs"), t.p("src/dangling.rs")])).unwrap().is_empty());
+    let run = |roots, ignore, follow_links, min_depth| {
+        find_entries(&FindOptions { walk: WalkOptions { roots, ignore, follow_links, min_depth, ..Default::default() }, dirs: true, ..Default::default() })
+            .unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+    };
+    let at = |es: &[rgapi::FindEntry], r: &str| es.iter().filter(|e| e.rel == Path::new(r)).map(|e| (e.path == t.p(r), e.file_type)).collect::<Vec<_>>();
+    let es = run(vec![t.0.clone(), t.p("src/file_link.rs"), t.p("ign_link")], true, false, None);
+    assert!(matches!(at(&es, "src/file_link.rs").as_slice(), [(true, ft)] if ft.is_symlink()) && at(&es, "ign_link").len() == 1);
+    assert!(at(&es, "src")[0].1.is_dir() && at(&es, "src/lib.rs")[0].1.is_file());
+    assert_eq!(at(&run(vec![t.0.clone(), t.p("src/file_link.rs")], false, false, Some(1)), "src/file_link.rs").len(), 1);
+    assert!(run(vec![t.p("src/dangling.rs")], false, true, Some(1)).is_empty());
+    for min in [None, Some(2)] {
+        assert!(matches!(at(&run(vec![t.0.clone(), t.p("src/dangling.rs")], false, true, min), "src/dangling.rs").as_slice(), [(true, ft)] if ft.is_symlink()));
+    }
 }
 
 #[test]
@@ -127,7 +146,7 @@ fn skip_skipped_ignores_non_permission_skipped_errors() {
     let opts =
         rgapi::NbOptions { walk: WalkOptions { roots: vec![t.0.clone()], ignore: false, ..Default::default() }, pattern: "hit".into(), ..Default::default() };
     let err = rgapi::nb_iter(&opts).unwrap().skip_denied().collect_timeout(None).err().unwrap();
-    assert!(err.is_skipped() && !err.is_permission_denied());
+    assert!(err.is_skipped() && !err.is_permission_denied() && err.path() == Some(t.p("bad.ipynb").canonicalize().unwrap().as_path()));
     let (cells, timed_out) = rgapi::nb_iter(&opts).unwrap().skip_skipped().collect_timeout(None).unwrap();
     assert!(!timed_out && cells.len() == 1 && cells[0].path == "good.ipynb");
 }
