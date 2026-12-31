@@ -168,11 +168,10 @@ class NbCell:
         "Source from the first matched line, prefixed `…[Ln]` when lines are elided; a leading `#|` directive line is kept"
         if not self.matches: return self.source
         n = self.matches[0].line_number
-        lines = self.source.split("\n")
+        lines = self.source.split("\n", n-1)
         pre = lines[0] if lines[0].startswith("#|") else ""
         if n <= (2 if pre else 1): return self.source
-        tail = "\n".join(lines[n-1:])
-        return f"{pre}…[L{n}]{tail}"
+        return f"{pre}…[L{n}]{lines[-1]}"
 
     def _repr_pretty_(self, p, cycle): p.text("..." if cycle else str(self))
 

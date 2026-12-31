@@ -14,7 +14,7 @@ classifiers = [
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",
 ]
-dependencies = ["fastcore>=2.2.29"]
+dependencies = ["fastcore>=2.3.48"]
 
 [project.optional-dependencies]
 test = ["fastws-cli>=0.0.42", "pytest"]

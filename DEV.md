@@ -15,7 +15,7 @@ python/rgapi/     public Python wrappers over `rgapi._core`, plus the `rgapi-nbr
 tests/            pytest coverage for the Python API
 ```
 
-The public Python API lives in `python/rgapi/__init__.py`. The extension module is private as `rgapi._core`; keep crate-like functions there and put Python-facing argument policy in the wrapper when that stays concise. For example, `glob=` and `ext=` are Python wrapper conveniences over the core include glob list. Every walking `_core` function takes the walk options as one dict, which PyO3 reads into `WalkOptions`. `_walk(root, **kwargs)` builds that dict. A new walk parameter adds a field to `WalkOptions` and a parameter to `_walk_args`. No `_core` signature changes.
+The public Python API lives in `python/rgapi/__init__.py`. The extension module is private as `rgapi._core`; keep crate-like functions there and put Python-facing argument policy in the wrapper when that stays concise. `fastcore.xtras.path_filters` merges `glob` with `include` and normalizes filters for existing paths. `walk_options` adds traversal settings. `_walk` adds the roots and sends one dictionary to PyO3, which reads it as `WalkOptions`. Adding a filter or traversal setting does not change the `_core` function signatures.
 
 ## Commands
 
