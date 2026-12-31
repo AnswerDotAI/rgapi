@@ -19,7 +19,7 @@ from stat import S_ISLNK, filemode
 
 from os import PathLike, fspath
 from pathlib import Path
-from fastcore.basics import listify
+from fastcore.xtras import path_filters, walk_options
 from fastcore.aio import then
 from fastcore.meta import delegates
 
@@ -60,29 +60,10 @@ def _context(context, before_context, after_context):
     return before_context, after_context
 
 
-def _walk(
-    root,
-    glob:str|list|None=None, # Include glob or globs; alias for `include`
-    include:str|list|None=None, # Include glob or globs, e.g. `*.py`
-    exclude:str|list|None=None, # Exclude glob or globs, e.g. `test_*.py`
-    ext:str|list|None=None, # Extension or extensions to require, without needing `*.`; ANDs with `include`/`glob`
-    hidden:bool=False, # Include hidden files and directories
-    ignore:bool=True, # Respect `.gitignore` and other ignore files
-    max_depth:int|None=None, # Maximum directory depth to descend
-    min_depth:int|None=None, # Minimum depth for returned/searched paths
-    max_filesize:int|None=None, # Skip files larger than this many bytes
-    follow_links:bool=False, # Follow symbolic links while walking
-    same_file_system:bool=False, # Do not cross filesystem boundaries
-    path_re:str|None=None, # Regex that relative paths must match
-    skip_path_re:str|None=None, # Regex for relative paths to skip
-    skip_dir:str|list|None=None, # Directory glob or globs to prune
-    skip_dir_re:str|None=None, # Directory regex used to prune traversal
-):
+@delegates(walk_options)
+def _walk(root, **kwargs):
     roots = [root] if isinstance(root, (str, PathLike)) else root
-    return dict(roots=list(map(_fs_path, roots)), includes=listify(include)+listify(glob), excludes=listify(exclude),
-        exts=listify(ext), hidden=hidden, ignore=ignore, max_depth=max_depth, min_depth=min_depth,
-        max_filesize=max_filesize, follow_links=follow_links, same_file_system=same_file_system, path_re=path_re, skip_path_re=skip_path_re,
-        skip_dirs=listify(skip_dir), skip_dir_re=skip_dir_re)
+    return dict(roots=list(map(_fs_path, roots)), **walk_options(**kwargs))
 
 def _find_walk(root, root_links, **kwargs):
     w = _walk(root, **kwargs)
@@ -459,4 +440,4 @@ Re-exported from `rgapi.nb` for convenience (`nbrg`, `nbrg_iter`, `nbrga`, `nbrg
 
 from .nb import *
 
-__all__ = ["fd", "ls", "fd_iter", "is_ignored", "rg", "rg_iter", "compile", "search_text", "rgstr", "search_path", "fda", "fda_iter", "rga", "rga_iter", "PathResults", "SearchResults", "SearchLine", "RgIter", "Regex", "nbrg", "nbrg_iter", "nbrga", "nbrga_iter"]
+__all__ = ["path_filters", "walk_options", "fd", "ls", "fd_iter", "is_ignored", "rg", "rg_iter", "compile", "search_text", "rgstr", "search_path", "fda", "fda_iter", "rga", "rga_iter", "PathResults", "SearchResults", "SearchLine", "RgIter", "Regex", "nbrg", "nbrg_iter", "nbrga", "nbrga_iter"]

@@ -23,9 +23,9 @@ struct WalkOptions(WalkOptionsCore);
 impl<'a, 'py> FromPyObject<'a, 'py> for WalkOptions {
     type Error = PyErr;
     fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
-        Ok(Self(WalkOptionsCore { roots: obj.get_item("roots")?.extract()?, includes: obj.get_item("includes")?.extract()?,
-            excludes: obj.get_item("excludes")?.extract()?, exts: obj.get_item("exts")?.extract()?, path_re: obj.get_item("path_re")?.extract()?,
-            skip_path_re: obj.get_item("skip_path_re")?.extract()?, skip_dirs: obj.get_item("skip_dirs")?.extract()?,
+        Ok(Self(WalkOptionsCore { roots: obj.get_item("roots")?.extract()?, includes: obj.get_item("include")?.extract()?,
+            excludes: obj.get_item("exclude")?.extract()?, exts: obj.get_item("ext")?.extract()?, path_re: obj.get_item("path_re")?.extract()?,
+            skip_path_re: obj.get_item("skip_path_re")?.extract()?, skip_dirs: obj.get_item("skip_dir")?.extract()?,
             skip_dir_re: obj.get_item("skip_dir_re")?.extract()?, hidden: obj.get_item("hidden")?.extract()?, ignore: obj.get_item("ignore")?.extract()?,
             max_depth: obj.get_item("max_depth")?.extract()?, min_depth: obj.get_item("min_depth")?.extract()?,
             max_filesize: obj.get_item("max_filesize")?.extract()?, follow_links: obj.get_item("follow_links")?.extract()?,

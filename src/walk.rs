@@ -160,9 +160,9 @@ pub(crate) fn content_iter<T, S>(walk: &WalkOptions, mut make_scan: impl FnMut()
             let dent = match entry { Ok(dent) => dent, Err(err) => return entry_err(err, max_depth).map_or(Ok(Vec::new()), Err) };
             if !dent.file_type().is_some_and(|ft| ft.is_file()) { return Ok(Vec::new()); }
             let path = dent.path();
-            let rel = rel_path(base, path);
-            if !filters.path_allowed(Path::new(&rel))? { return Ok(Vec::new()); }
-            scan(path, rel, cancel)
+            let rel = relative_path(base, path);
+            if !filters.path_allowed(rel)? { return Ok(Vec::new()); }
+            scan(path, path_label(rel), cancel)
         }
     }))
 }
@@ -340,8 +340,6 @@ fn relative_path<'a>(base: &Path, path: &'a Path) -> &'a Path {
 }
 
 fn path_label(path: &Path) -> String { path.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/") }
-
-fn rel_path(base: &Path, path: &Path) -> String { path_label(relative_path(base, path)) }
 
 pub struct PathFilters {
     includes: Option<GlobSet>, excludes: Option<GlobSet>, exts: Option<GlobSet>, path_re: Option<RegexMatcher>, skip_path_re: Option<RegexMatcher>,
