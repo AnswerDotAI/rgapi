@@ -381,11 +381,16 @@ def test_line_local_regexes_and_smart_case():
     assert not compile(r"foo[A-Z]", smart_case=True).is_match("FOOX")
     for pattern in [r"foo\nbar", r"foo\x0Dbar"]:
         with pytest.raises(ValueError, match="multiline=True"): compile(pattern)
+    for pat in (r"^$", r".*", r"^", r"$", r"\bfoo\b"):
+        buf, local = compile(pat), compile(r"(?=)" + pat)
+        for text in ("", "\n", "\r\n", "foo\n", "foo\r\n", "foo\n\n", "foo\r\n\r\n", "foo\r\nbar\r\n"):
+            assert buf.finditer(text) == local.finditer(text) and buf.is_match(text) == local.is_match(text)
+    with pytest.raises(ValueError, match="position 1:"): compile("[")
 
 
 def test_regex_runtime_errors(tmp_path):
-    assert [r.matches for r in rgstr(r"\bfoo\b", "x"*5_000_000 + " foo")] == [[(5_000_001, 5_000_004)]]  # long line, hard pattern
-    assert len(rgstr(r"\b(alpha|beta|gamma|delta|epsilon|zeta|eta|theta)\b", "qwerty uiop asdf\n"*400_000 + "beta")) == 1  # many lines, one budget each
+    assert [r.matches for r in rgstr(r"(?<= )foo", "x"*1_500_000 + " foo")] == [[(1_500_001, 1_500_004)]]  # long line, hard pattern
+    assert len(rgstr(r"(?<= )foo", ("x"*50_000 + "\n")*500 + " foo")) == 1  # many lines, one budget each
     pattern, text = r"(a|b|ab)*(?>c)", "ab"*26
     p = tmp_path/text
     p.mkdir()
@@ -656,9 +661,9 @@ def test_nbrg_paths(tmp_path):
 
 
 def test_rg_paths_cap_semantics(tmp_path):
-    (tmp_path / "one.txt").write_text("needle\n")
+    (tmp_path / "one.txt").write_text("needle\nneedle\n")
     (tmp_path / "two.txt").write_text("needle\n")
-    exact = rg("needle", str(tmp_path), paths=True, max_results=2)
+    exact = rg("needle", str(tmp_path), paths=True, max_results=2, context=1)
     assert sorted(exact) == [tmp_path/"one.txt", tmp_path/"two.txt"] and exact.stop_reason is None
     assert rg("needle", str(tmp_path), paths=True, max_results=1).stop_reason == "max_results"
     exact_t = rg("needle", str(tmp_path), paths=True, max_results=2, timeout_ms=10_000)

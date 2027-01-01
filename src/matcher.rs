@@ -1,5 +1,5 @@
 use ast::ClassSetItem;
-use fancy_regex::{Assertion::{EndLine, StartLine}, Expr, Regex, RegexBuilder};
+use fancy_regex::{Assertion::{EndLine, LeftWordBoundary, RightWordBoundary, StartLine, WordBoundary}, Expr, Regex, RegexBuilder};
 use grep_matcher::{LineTerminator, Match, Matcher, NoCaptures};
 use regex_syntax::{ast::{self, Ast, Visitor}, hir::{Class, Hir, HirKind, translate::Translator}};
 use std::fmt::Display;
@@ -9,40 +9,54 @@ use crate::RgApiError;
 /// fancy-regex counts every start position of an unanchored search against its backtracking limit. Its default of one million therefore fails hard patterns, such as those using backreferences, on lines longer than about a million characters. This limit allows lines of about 20 million characters. A catastrophic pattern still fails within about 0.2 seconds.
 const BACKTRACK_LIMIT: usize = 20_000_000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope { Line, Multiline, Path }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatchMode { Whole, LineBuffer, LineByLine }
+
 /// A fancy-regex matcher for grep-searcher. Ordinary line-safe patterns search whole buffers; other line-oriented patterns search individual lines, without terminators. Both paths use the same regex engine and return UTF-8 byte offsets.
 #[derive(Debug, Clone)]
-pub struct RegexMatcher { regex: Regex, line_oriented: bool, whole_buffer: bool }
+pub struct RegexMatcher { regex: Regex, mode: MatchMode }
 
 impl RegexMatcher {
-    pub(crate) fn path(pattern: &str, smart_case: bool) -> Result<Self, RgApiError> { Self::build(pattern, None, smart_case, false, false) }
+    pub(crate) fn path(pattern: &str, smart_case: bool) -> Result<Self, RgApiError> { Self::build(pattern, None, smart_case, Scope::Path) }
+
+    pub(crate) fn is_line_oriented(&self) -> bool { self.mode != MatchMode::Whole }
 
     pub fn is_match_str(&self, text: &str) -> Result<bool, RgApiError> { Matcher::is_match(self, text.as_bytes()).map_err(regex_error) }
 
-    fn build(pattern: &str, case_sensitive: Option<bool>, smart_case: bool, line_oriented: bool, line_anchors: bool) -> Result<Self, RgApiError> {
-        // Parse with the same anchor defaults as the compiled regex. Fancy's resolved
-        // tree excludes group names, escape names and comments from smart-case analysis.
-        let parsed = if line_anchors { format!("(?mR){pattern}") } else { pattern.to_string() };
-        let tree = Expr::parse_tree(&parsed).map_err(regex_error)?;
+    fn build(pattern: &str, case_sensitive: Option<bool>, smart_case: bool, scope: Scope) -> Result<Self, RgApiError> {
+        let (smart, line_check) = (case_sensitive.is_none() && smart_case, scope == Scope::Line);
         let mut analysis = Analysis::default();
-        let mut stack = vec![&tree.expr];
-        while let Some(expr) = stack.pop() {
-            analysis.expression(expr)?;
-            stack.extend(expr.children_iter());
+        if smart || line_check {
+            // Parse with the same anchor defaults as the compiled regex. Fancy's resolved
+            // tree excludes group names, escape names and comments from smart-case analysis.
+            let tree = if line_check {
+                Expr::parse_tree(&format!("(?mR){pattern}")).map_err(|err| regex_error(Expr::parse_tree(pattern).err().unwrap_or(err)))?
+            } else { Expr::parse_tree(pattern).map_err(regex_error)? };
+            let mut stack = vec![&tree.expr];
+            while let Some(expr) = stack.pop() {
+                analysis.expression(expr)?;
+                stack.extend(expr.children_iter());
+            }
+            if line_check && analysis.literal_newline {
+                return Err(RgApiError::new("a literal newline or carriage return is not allowed in a regex without multiline=True"));
+            }
         }
-        if line_oriented && analysis.literal_newline {
-            return Err(RgApiError::new("a literal newline or carriage return is not allowed in a regex without multiline=True"));
-        }
-        let insensitive = case_sensitive.map_or(smart_case && analysis.literals.any && !analysis.literals.uppercase, |s| !s);
+        let insensitive = case_sensitive.map_or(smart && analysis.literals.any && !analysis.literals.uppercase, |s| !s);
+        let line_anchors = scope != Scope::Path;
         let regex = RegexBuilder::new(pattern).multi_line(line_anchors).crlf(line_anchors).case_insensitive(insensitive).backtrack_limit(BACKTRACK_LIMIT)
             .build().map_err(regex_error)?;
-        Ok(Self { regex, line_oriented, whole_buffer: !line_oriented || !analysis.line_local })
+        let mode = if !line_check { MatchMode::Whole } else if analysis.line_local { MatchMode::LineByLine } else { MatchMode::LineBuffer };
+        Ok(Self { regex, mode })
     }
 }
 
 /// Compile a content regex, including backreferences and lookaround. With `multiline=false`, matching is confined to individual lines and literal line endings are rejected. With `multiline=true`, the whole input is searched.
 pub fn compile_regex(pattern: &str, case_sensitive: Option<bool>, smart_case: bool, multiline: bool) -> Result<RegexMatcher, RgApiError> {
     if pattern.is_empty() { return Err(RgApiError::new("pattern may not be empty")); }
-    RegexMatcher::build(pattern, case_sensitive, smart_case, !multiline, true)
+    RegexMatcher::build(pattern, case_sensitive, smart_case, if multiline { Scope::Multiline } else { Scope::Line })
 }
 
 fn regex_error(error: impl Display) -> RgApiError { RgApiError::new(error.to_string()) }
@@ -52,25 +66,28 @@ impl Matcher for RegexMatcher {
     type Error = fancy_regex::Error;
 
     fn new_captures(&self) -> Result<NoCaptures, Self::Error> { Ok(NoCaptures::new()) }
-    fn line_terminator(&self) -> Option<LineTerminator> { self.line_oriented.then(LineTerminator::crlf) }
+    fn line_terminator(&self) -> Option<LineTerminator> { self.is_line_oriented().then(LineTerminator::crlf) }
 
     fn find_at(&self, haystack: &[u8], mut at: usize) -> Result<Option<Match>, Self::Error> {
-        if at > haystack.len() { return Ok(None); }
+        let buf =
+            if self.mode == MatchMode::LineBuffer { haystack.strip_suffix(b"\n").map_or(haystack, |b| b.strip_suffix(b"\r").unwrap_or(b)) } else { haystack };
+        if at > buf.len() { return Ok(None); }
+        if self.mode == MatchMode::LineBuffer && at > 0 && at < buf.len() && buf[at - 1] == b'\r' && buf[at] == b'\n' { at += 1; }
         // grep-matcher advances empty matches by one byte; fancy's VM must never
         // start its next search in the middle of a UTF-8 character.
-        while at < haystack.len() && haystack[at] & 0xC0 == 0x80 { at += 1; }
-        if self.whole_buffer { return self.regex.find_from_pos(haystack, at).map(|m| m.map(|m| Match::new(m.start(), m.end()))); }
+        while at < buf.len() && buf[at] & 0xC0 == 0x80 { at += 1; }
+        if self.mode != MatchMode::LineByLine { return self.regex.find_from_pos(buf, at).map(|m| m.map(|m| Match::new(m.start(), m.end()))); }
         // Keep the beginning of the current line for anchors and lookbehind when
         // grep-matcher asks for another match part-way through it.
-        let mut start = haystack[..at].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let mut start = buf[..at].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
         loop {
-            if start > 0 && start == haystack.len() { return Ok(None); }
-            let end = haystack[start..].iter().position(|&b| b == b'\n').map_or(haystack.len(), |i| start + i);
-            let line = &haystack[start..end];
-            let line = if end < haystack.len() { line.strip_suffix(b"\r").unwrap_or(line) } else { line };
+            if start > 0 && start == buf.len() { return Ok(None); }
+            let end = buf[start..].iter().position(|&b| b == b'\n').map_or(buf.len(), |i| start + i);
+            let line = &buf[start..end];
+            let line = if end < buf.len() { line.strip_suffix(b"\r").unwrap_or(line) } else { line };
             let pos = at.saturating_sub(start);
             if pos <= line.len() && let Some(m) = self.regex.find_from_pos(line, pos)? { return Ok(Some(Match::new(start + m.start(), start + m.end()))); }
-            if end == haystack.len() { return Ok(None); }
+            if end == buf.len() { return Ok(None); }
             start = end + 1;
         }
     }
@@ -95,8 +112,9 @@ impl Analysis {
                 self.literal_newline |= newline && matches!(class.kind(), HirKind::Literal(_));
             }
             Expr::Any { newline, crlf } => self.line_local |= *newline || !crlf,
-            Expr::Empty | Expr::Concat(_) | Expr::Alt(_) | Expr::Group(_) | Expr::Repeat { .. } | Expr::Assertion(StartLine { .. } | EndLine { .. }) => {}
-            // Text anchors, word boundaries and fancy constructs use line-local input,
+            Expr::Empty | Expr::Concat(_) | Expr::Alt(_) | Expr::Group(_) | Expr::Repeat { .. } => {}
+            Expr::Assertion(StartLine { crlf: true } | EndLine { crlf: true } | WordBoundary | LeftWordBoundary | RightWordBoundary) => {}
+            // Text anchors, \B, half-boundaries and fancy constructs use line-local input,
             // so captures and assertions cannot inspect neighbouring lines.
             _ => self.line_local = true,
         }

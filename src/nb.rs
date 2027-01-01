@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -63,10 +64,12 @@ pub fn nb_search_file(
 
 pub type NbIter = StreamIter<NbCell>;
 
+/// Stream matching cells across notebooks under `opts.walk`. Defaults empty `opts.walk.exts` to `["ipynb"]`.
 pub fn nb_iter(opts: &NbOptions) -> Result<NbIter, RgApiError> {
     let matcher = compile_regex(&opts.pattern, opts.case_sensitive, opts.smart_case, opts.multiline)?;
     let (cell_context, max_count) = (opts.cell_context, opts.max_count);
-    content_iter(&opts.walk, move || {
+    let walk = if opts.walk.exts.is_empty() { Cow::Owned(WalkOptions { exts: vec!["ipynb".into()], ..opts.walk.clone() }) } else { Cow::Borrowed(&opts.walk) };
+    content_iter(&walk, move || {
         let mut searcher = TextSearcher::new(matcher.clone());
         move |path, rel, _| {
             if max_count == Some(0) { return Ok(Vec::new()); }
