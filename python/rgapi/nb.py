@@ -49,7 +49,7 @@ def nbrg(
     """Search `.ipynb` cell sources and prompt replies under `root` in parallel, returning matched cells, paths, or a count.
 
     For each `solveit_ai` cell, `source` includes the prompt's first Markdown reply after a newline. Other outputs and metadata are not searched. Backreferences and lookaround are line-local by default. `multiline=True` allows matching across lines within a cell, never across cells; `^` and `$` still anchor individual lines. Compilation or backtracking-limit failures raise `ValueError`; timeouts cannot interrupt an in-progress regex evaluation. Metadata `nbdev` directives display as a bracket tag after the cell id (e.g. `nb.ipynb:c1[export]:…`). A match preview starts at the first matched line and marks omitted earlier lines as `…[Ln]` (1-based), keeping any leading `#|` directive line as in `#| export…[L4]needle here`."""
-    sel = _Selection(_walk(root, ext="ipynb", **kwargs), paths, count, max_results, timeout_ms)
+    sel = _Selection(_walk(root, **kwargs), paths, count, max_results, timeout_ms)
     rows, timed_out = _core.nb_search(sel.walk, pattern, case_sensitive, smart_case, cell_context, multiline, timeout_ms)
     return _cell_results(sel, rows, timed_out, maxlen)
 
@@ -66,7 +66,7 @@ def nbrg_iter(
     **kwargs
 ):
     "Search `.ipynb` cell sources and prompt replies lazily, yielding `NbCell` rows as they are found."
-    it = _core.nb_iter(_walk(root, ext="ipynb", **kwargs), pattern, case_sensitive, smart_case, cell_context, multiline)
+    it = _core.nb_iter(_walk(root, **kwargs), pattern, case_sensitive, smart_case, cell_context, multiline)
     return (_row_to_cell(row, maxlen) for row in it)
 
 
@@ -86,7 +86,7 @@ async def nbrga(
     **kwargs
 ):
     "Async `nbrg`: search notebooks on Rust threads without blocking the event loop."
-    sel = _Selection(_walk(root, ext="ipynb", **kwargs), paths, count, max_results, timeout_ms)
+    sel = _Selection(_walk(root, **kwargs), paths, count, max_results, timeout_ms)
     rows, timed_out = await _acall(_core.nb_search, sel.walk, pattern, case_sensitive, smart_case, cell_context, multiline, timeout_ms)
     return _cell_results(sel, rows, timed_out, maxlen)
 
@@ -104,7 +104,7 @@ async def nbrga_iter(
     **kwargs
 ):
     "Async `nbrg_iter`: yield `NbCell` rows as they are found; early exit cancels the search."
-    async with aclosing(_batches(_core.nb_search, batch_max, _walk(root, ext="ipynb", **kwargs), pattern,
+    async with aclosing(_batches(_core.nb_search, batch_max, _walk(root, **kwargs), pattern,
         case_sensitive, smart_case, cell_context, multiline)) as batches:
         async for rows,_ in batches:
             for row in rows: yield _row_to_cell(row, maxlen)

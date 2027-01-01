@@ -237,13 +237,14 @@ def _rg(
     **kwargs
 ):
     sel = _Selection(_walk(root, **kwargs), paths, count, max_results, timeout_ms, summary)
-    before_context, after_context = _context(context, before_context, after_context)
+    before_context, after_context = (0, 0) if paths or count else _context(context, before_context, after_context)
     args = (sel.walk, pattern, case_sensitive, smart_case, before_context, after_context)
     if summary:
         res = _acall(_core.block_search, *args, timeout_ms) if async_ else _core.block_search(*args, timeout_ms)
         return then(res, lambda r: _block_post(*r, max_results, before_context, after_context, maxlen, lnhashs))
-    if not async_ and (count or paths) and timeout_ms is None: return sel.lines(_core.rg_iter(*args, False))
-    res = _acall(_core.rg, *args, lnhashs, timeout_ms) if async_ else _core.rg(*args, lnhashs, timeout_ms)
+    max_count = 1 if paths else None
+    if not async_ and (count or paths) and timeout_ms is None: return sel.lines(_core.rg_iter(*args, False, max_count))
+    res = _acall(_core.rg, *args, lnhashs, timeout_ms, max_count) if async_ else _core.rg(*args, lnhashs, timeout_ms, max_count)
     return then(res, lambda r: sel.lines(*r))
 
 

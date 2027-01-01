@@ -12,9 +12,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
 
 use rgapi::{
-    FindOptions, NbCell, NbOptions, RgApiError, RgOptions, SearchBlock, SearchLine, StreamIter, WalkOptions as WalkOptionsCore, block_iter as block_iter_core,
-    compile_regex, find_iter as find_iter_core, is_ignored as is_ignored_core, nb_iter as nb_iter_core, nb_search_file, resolve_roots, rg_iter as rg_iter_core,
-    search_path as search_path_core, search_text as search_text_core, spans_for,
+    FindOptions, NbCell, NbOptions, RgApiError, RgOptions, SearchBlock, SearchKind, SearchLine, StreamIter, WalkOptions as WalkOptionsCore,
+    block_iter as block_iter_core, compile_regex, find_iter as find_iter_core, is_ignored as is_ignored_core, nb_iter as nb_iter_core, nb_search_file,
+    resolve_roots, rg_iter as rg_iter_core, search_path as search_path_core, search_text as search_text_core, spans_for,
 };
 use std::path::Path;
 
@@ -36,26 +36,8 @@ impl<'a, 'py> FromPyObject<'a, 'py> for WalkOptions {
 /// One matched or context source line returned by `rg`, `rg_iter`, `rgstr`, `search_text`, or `search_path`.
 #[pyclass(name = "SearchLine", eq)]
 #[derive(Clone)]
-struct SearchLinePy {
-    /// Row role: `'match'`, `'before'`, `'after'`, or `'context'`.
-    #[pyo3(get)] kind: String,
-    /// Relative path label for the file (empty for `rgstr`).
-    #[pyo3(get)] path: String,
-    /// 1-based line number in the file.
-    #[pyo3(get)] line_number: u64,
-    /// Hash-verified `lineno|hash|` address compatible with `exhash`.
-    #[pyo3(get)] lnhash: String,
-    /// Line text without a trailing newline.
-    #[pyo3(get)] line: String,
-    /// UTF-8 byte `(start, end)` match spans on `'match'` rows (empty on context rows).
-    #[pyo3(get)] matches: Vec<(usize, usize)>, display_lnhash: bool,
-}
-impl PartialEq for SearchLinePy {
-    fn eq(&self, other: &Self) -> bool {
-        self.kind == other.kind && self.path == other.path && self.line_number == other.line_number && self.lnhash == other.lnhash && self.line == other.line
-            && self.matches == other.matches
-    }
-}
+struct SearchLinePy { inner: SearchLine, display_lnhash: bool }
+impl PartialEq for SearchLinePy { fn eq(&self, other: &Self) -> bool { self.inner == other.inner } }
 
 const MAXLEN: usize = 180; // Most characters shown per displayed line
 
@@ -66,29 +48,48 @@ fn preview(text: &str, width: usize) -> String {
 
 #[pymethods]
 impl SearchLinePy {
+    /// Row role: `'match'`, `'before'`, `'after'`, or `'context'`.
+    #[getter]
+    fn kind(&self) -> &'static str { self.inner.kind.as_str() }
+    /// Relative path label for the file (empty for `rgstr`).
+    #[getter]
+    fn path(&self) -> &str { &self.inner.path }
+    /// 1-based line number in the file.
+    #[getter]
+    fn line_number(&self) -> u64 { self.inner.line_number }
+    /// Hash-verified `lineno|hash|` address compatible with `exhash`.
+    #[getter]
+    fn lnhash(&self) -> String { self.inner.lnhash() }
+    /// Line text without a trailing newline.
+    #[getter]
+    fn line(&self) -> &str { &self.inner.line }
+    /// UTF-8 byte `(start, end)` match spans on `'match'` rows (empty on context rows).
+    #[getter]
+    fn matches(&self) -> Vec<(usize, usize)> { self.inner.matches.iter().map(|m| (m.start, m.end)).collect() }
+
     /// Return this row's fields (`kind`, `path`, `line_number`, `lnhash`, `line`, `matches`) as a plain `dict`.
     fn asdict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
         let dict = PyDict::new(py);
-        dict.set_item("kind", &self.kind)?;
-        dict.set_item("path", &self.path)?;
-        dict.set_item("line_number", self.line_number)?;
-        dict.set_item("lnhash", &self.lnhash)?;
-        dict.set_item("line", &self.line)?;
-        dict.set_item("matches", self.matches.clone())?;
+        dict.set_item("kind", self.kind())?;
+        dict.set_item("path", self.path())?;
+        dict.set_item("line_number", self.line_number())?;
+        dict.set_item("lnhash", self.lnhash())?;
+        dict.set_item("line", self.line())?;
+        dict.set_item("matches", self.matches())?;
         Ok(dict.unbind())
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "SearchLine(kind={:?}, path={:?}, line_number={}, lnhash={:?}, line={:?}, matches={:?})",
-            self.kind, self.path, self.line_number, self.lnhash, self.line, self.matches
+            "SearchLine(kind={:?}, path={:?}, line_number={}, lnhash={:?}, line={:?}, matches={:?})", self.kind(), self.path(), self.line_number(),
+            self.lnhash(), self.line(), self.matches()
         )
     }
     fn __str__(&self) -> String {
-        let sep = if self.kind == "match" { ":" } else { "-" };
-        let prefix = if self.path.is_empty() { String::new() } else { format!("{}{}", self.path, sep) };
-        if self.display_lnhash { format!("{}{}{}", prefix, self.lnhash, preview(&self.line, MAXLEN)) }
-        else { format!("{}{}{}{}", prefix, self.line_number, sep, preview(&self.line, MAXLEN)) }
+        let sep = if self.inner.kind == SearchKind::Match { ":" } else { "-" };
+        let prefix = if self.inner.path.is_empty() { String::new() } else { format!("{}{}", self.inner.path, sep) };
+        if self.display_lnhash { format!("{}{}{}", prefix, self.lnhash(), preview(&self.inner.line, MAXLEN)) }
+        else { format!("{}{}{}{}", prefix, self.inner.line_number, sep, preview(&self.inner.line, MAXLEN)) }
     }
     fn _repr_pretty_(&self, p: &Bound<'_, PyAny>, cycle: bool) -> PyResult<()> {
         let text = if cycle { "...".to_string() } else { self.__str__() };
@@ -242,8 +243,8 @@ fn find_py<'py>(
 }
 #[pyfunction(name = "search_text")]
 fn search_text_py(matcher: PyRef<'_, RegexPy>, text: &str, path: &str, before_context: usize, after_context: usize) -> PyResult<Vec<SearchLinePy>> {
-    search_text_core(path.to_string(), text, &matcher.matcher, before_context, after_context, false)
-        .map(|lines| lines.into_iter().map(SearchLinePy::from).collect()).map_err(value_error)
+    search_text_core(path.to_string(), text, &matcher.matcher, before_context, after_context).map(|lines| lines.into_iter().map(SearchLinePy::from).collect())
+        .map_err(value_error)
 }
 #[pyfunction(name = "search_path")]
 fn search_path_py(
@@ -254,11 +255,11 @@ fn search_path_py(
         .map_err(value_error)
 }
 
-#[pyfunction(name = "rg", signature = (walk, pattern, case_sensitive, smart_case, before_context, after_context, lnhash, timeout_ms=None, callback=None))]
+#[pyfunction(name = "rg", signature = (walk, pattern, case_sensitive, smart_case, before_context, after_context, lnhash, timeout_ms=None, max_count=None, callback=None))]
 fn rg_py<'py>(
     py: Python<'py>, walk: WalkOptions, pattern: String, case_sensitive: Option<bool>, smart_case: bool, before_context: usize, after_context: usize,
-    lnhash: bool, timeout_ms: Option<u64>, callback: Option<Callback>) -> PyResult<Bound<'py, PyAny>> {
-    let opts = RgOptions { walk: walk.0, pattern, case_sensitive, smart_case, before_context, after_context, ..RgOptions::default() };
+    lnhash: bool, timeout_ms: Option<u64>, max_count: Option<usize>, callback: Option<Callback>) -> PyResult<Bound<'py, PyAny>> {
+    let opts = RgOptions { walk: walk.0, pattern, case_sensitive, smart_case, before_context, after_context, max_count };
     deliver(py, rg_iter_core(&opts), move |line| search_line_py(line, lnhash), timeout_ms, callback)
 }
 
@@ -269,11 +270,11 @@ fn block_search_py<'py>(
     let opts = RgOptions { walk: walk.0, pattern, case_sensitive, smart_case, before_context, after_context, ..RgOptions::default() };
     deliver(py, block_iter_core(&opts), block_row, timeout_ms, callback)
 }
-#[pyfunction(name = "rg_iter")]
+#[pyfunction(name = "rg_iter", signature = (walk, pattern, case_sensitive, smart_case, before_context, after_context, lnhash, max_count=None))]
 fn rg_iter_py(
-    walk: WalkOptions, pattern: String, case_sensitive: Option<bool>, smart_case: bool, before_context: usize, after_context: usize, lnhash: bool
-) -> PyResult<RowIter> {
-    let opts = RgOptions { walk: walk.0, pattern, case_sensitive, smart_case, before_context, after_context, ..RgOptions::default() };
+    walk: WalkOptions, pattern: String, case_sensitive: Option<bool>, smart_case: bool, before_context: usize, after_context: usize, lnhash: bool,
+    max_count: Option<usize>) -> PyResult<RowIter> {
+    let opts = RgOptions { walk: walk.0, pattern, case_sensitive, smart_case, before_context, after_context, max_count };
     Ok(RowIter::new(rg_iter_core(&opts).map_err(value_error)?, move |line| search_line_py(line, lnhash)))
 }
 
@@ -325,14 +326,9 @@ fn nb_search_file_py(
     Ok(cells.into_iter().map(nb_row).collect())
 }
 
-impl From<SearchLine> for SearchLinePy {
-    fn from(line: SearchLine) -> Self {
-        Self { kind: line.kind.as_str().to_string(), path: line.path, line_number: line.line_number, lnhash: line.lnhash, line: line.line,
-            matches: line.matches.into_iter().map(|m| (m.start, m.end)).collect(), display_lnhash: false }
-    }
-}
+impl From<SearchLine> for SearchLinePy { fn from(inner: SearchLine) -> Self { Self { inner, display_lnhash: false } } }
 
-fn search_line_py(line: SearchLine, display_lnhash: bool) -> SearchLinePy { SearchLinePy { display_lnhash, ..SearchLinePy::from(line) } }
+fn search_line_py(inner: SearchLine, display_lnhash: bool) -> SearchLinePy { SearchLinePy { inner, display_lnhash } }
 
 #[pymodule]
 mod _core {
